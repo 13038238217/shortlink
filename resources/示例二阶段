@@ -1,0 +1,544 @@
+#include <iostream>
+#include <vector>
+#include <map>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <condition_variable>
+#include <thread>
+#include <cassert>
+#include <cstring>
+#include <unistd.h>
+#include <sys/epoll.h>
+#include <sys/eventfd.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <errno.h>
+#include <chrono>
+
+// 前置声明，解决循环依赖
+class EventLoop;
+class Poller;
+
+/************************* 工具函数 *************************/
+int setNonBlockAndCloseOnExec(int fd)
+{
+    int flags = fcntl(fd, F_GETFL, 0);
+    fcntl(fd, F_SETFL, flags | O_NONBLOCK | O_CLOEXEC);
+    return fd;
+}
+
+/************************* Channel类：事件处理器（完全复用阶段一） *************************/
+class Channel
+{
+public:
+    using EventCallback = std::function<void()>;
+    static const int kNoneEvent = 0;
+    static const int kReadEvent = EPOLLIN | EPOLLPRI;
+    static const int kWriteEvent = EPOLLOUT;
+
+    Channel(EventLoop* loop, int fd);
+    ~Channel() = default;
+
+    void handleEvent();
+    void setReadCallback(EventCallback cb) { readCallback_ = std::move(cb); }
+    void setWriteCallback(EventCallback cb) { writeCallback_ = std::move(cb); }
+    void setCloseCallback(EventCallback cb) { closeCallback_ = std::move(cb); }
+    void setErrorCallback(EventCallback cb) { errorCallback_ = std::move(cb); }
+
+    void enableReading() { events_ |= kReadEvent; update(); }
+    void enableWriting() { events_ |= kWriteEvent; update(); }
+    void disableReading() { events_ &= ~kReadEvent; update(); }
+    void disableWriting() { events_ &= ~kWriteEvent; update(); }
+    void disableAll() { events_ = kNoneEvent; update(); }
+
+    int fd() const { return fd_; }
+    int events() const { return events_; }
+    void set_revents(int revt) { revents_ = revt; }
+    bool isNoneEvent() const { return events_ == kNoneEvent; }
+    bool isWriting() const { return events_ & kWriteEvent; }
+    bool isReading() const { return events_ & kReadEvent; }
+    EventLoop* ownerLoop() { return loop_; }
+    bool addedToLoop() const { return addedToLoop_; }
+    void setAddedToLoop(bool added) { addedToLoop_ = added; }
+
+private:
+    void update();
+
+    EventLoop* loop_;
+    const int fd_;
+    int events_;
+    int revents_;
+    bool addedToLoop_;
+
+    EventCallback readCallback_;
+    EventCallback writeCallback_;
+    EventCallback closeCallback_;
+    EventCallback errorCallback_;
+};
+
+/************************* Poller抽象基类：IO多路复用抽象（完全复用阶段一） *************************/
+class Poller
+{
+public:
+    using ChannelList = std::vector<Channel*>;
+
+    Poller(EventLoop* loop) : ownerLoop_(loop) {}
+    virtual ~Poller() = default;
+
+    virtual void poll(int timeoutMs, ChannelList* activeChannels) = 0;
+    virtual void updateChannel(Channel* channel) = 0;
+    virtual void removeChannel(Channel* channel) = 0;
+
+    virtual bool hasChannel(Channel* channel) const
+    {
+        auto it = channels_.find(channel->fd());
+        return it != channels_.end() && it->second == channel;
+    }
+
+    static std::unique_ptr<Poller> newDefaultPoller(EventLoop* loop);
+
+protected:
+    using ChannelMap = std::map<int, Channel*>;
+    ChannelMap channels_;
+    EventLoop* ownerLoop_;
+};
+
+/************************* EPollPoller类：epoll具体实现（完全复用阶段一） *************************/
+class EPollPoller : public Poller
+{
+public:
+    EPollPoller(EventLoop* loop);
+    ~EPollPoller() override;
+
+    void poll(int timeoutMs, ChannelList* activeChannels) override;
+    void updateChannel(Channel* channel) override;
+    void removeChannel(Channel* channel) override;
+
+private:
+    static const int kInitEventListSize = 16;
+    void update(int operation, Channel* channel);
+    void fillActiveChannels(int numEvents, ChannelList* activeChannels) const;
+
+    int epollfd_;
+    using EventList = std::vector<struct epoll_event>;
+    EventList events_;
+};
+
+EPollPoller::EPollPoller(EventLoop* loop)
+    : Poller(loop), epollfd_(epoll_create1(EPOLL_CLOEXEC)), events_(kInitEventListSize)
+{
+    if (epollfd_ < 0) { perror("epoll_create1 failed"); exit(EXIT_FAILURE); }
+}
+
+EPollPoller::~EPollPoller() { close(epollfd_); }
+
+void EPollPoller::poll(int timeoutMs, ChannelList* activeChannels)
+{
+    int numEvents = epoll_wait(epollfd_, &*events_.begin(), static_cast<int>(events_.size()), timeoutMs);
+    int savedErrno = errno;
+
+    if (numEvents > 0)
+    {
+        fillActiveChannels(numEvents, activeChannels);
+        if (static_cast<size_t>(numEvents) == events_.size()) events_.resize(events_.size() * 2);
+    }
+    else if (numEvents == 0) {}
+    else
+    {
+        if (savedErrno != EINTR) { errno = savedErrno; perror("epoll_wait failed"); }
+    }
+}
+
+void EPollPoller::updateChannel(Channel* channel)
+{
+    const int fd = channel->fd();
+    if (!channel->addedToLoop())
+    {
+        update(EPOLL_CTL_ADD, channel);
+        channel->setAddedToLoop(true);
+        channels_[fd] = channel;
+    }
+    else
+    {
+        if (channel->isNoneEvent())
+        {
+            update(EPOLL_CTL_DEL, channel);
+            channel->setAddedToLoop(false);
+            channels_.erase(fd);
+        }
+        else { update(EPOLL_CTL_MOD, channel); }
+    }
+}
+
+void EPollPoller::removeChannel(Channel* channel)
+{
+    int fd = channel->fd();
+    update(EPOLL_CTL_DEL, channel);
+    channel->setAddedToLoop(false);
+    channels_.erase(fd);
+}
+
+void EPollPoller::update(int operation, Channel* channel)
+{
+    struct epoll_event event;
+    memset(&event, 0, sizeof(event));
+    event.events = channel->events();
+    event.data.ptr = channel;
+    int fd = channel->fd();
+
+    if (epoll_ctl(epollfd_, operation, fd, &event) < 0) perror("epoll_ctl failed");
+}
+
+void EPollPoller::fillActiveChannels(int numEvents, ChannelList* activeChannels) const
+{
+    for (int i = 0; i < numEvents; ++i)
+    {
+        Channel* channel = static_cast<Channel*>(events_[i].data.ptr);
+        channel->set_revents(events_[i].events);
+        activeChannels->push_back(channel);
+    }
+}
+
+std::unique_ptr<Poller> Poller::newDefaultPoller(EventLoop* loop) { return std::make_unique<EPollPoller>(loop); }
+
+/************************* EventLoop类：事件循环核心（完全复用阶段一） *************************/
+class EventLoop
+{
+public:
+    using Functor = std::function<void()>;
+
+    EventLoop();
+    ~EventLoop();
+
+    void loop();
+    void quit();
+
+    void updateChannel(Channel* channel);
+    void removeChannel(Channel* channel);
+
+    bool isInLoopThread() const { return threadId_ == std::this_thread::get_id(); }
+    void assertInLoopThread() { if (!isInLoopThread()) { perror("EventLoop: not in loop thread"); exit(EXIT_FAILURE); } }
+
+    void runInLoop(Functor cb);
+    void queueInLoop(Functor cb);
+
+    void wakeup();
+
+    static EventLoop* getEventLoopOfCurrentThread();
+
+private:
+    void handleWakeup();
+    void doPendingFunctors();
+
+    using ChannelList = std::vector<Channel*>;
+
+    bool looping_;
+    bool quit_;
+    bool callingPendingFunctors_;
+    const std::thread::id threadId_;
+    std::unique_ptr<Poller> poller_;
+    int wakeupFd_;
+    std::unique_ptr<Channel> wakeupChannel_;
+    ChannelList activeChannels_;
+    std::mutex mutex_;
+    std::vector<Functor> pendingFunctors_;
+};
+
+__thread EventLoop* t_loopInThisThread = nullptr;
+
+EventLoop::EventLoop()
+    : looping_(false), quit_(false), callingPendingFunctors_(false),
+      threadId_(std::this_thread::get_id()), poller_(Poller::newDefaultPoller(this)),
+      wakeupFd_(eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC)),
+      wakeupChannel_(std::make_unique<Channel>(this, wakeupFd_))
+{
+    if (t_loopInThisThread) { perror("Another EventLoop exists in this thread"); exit(EXIT_FAILURE); }
+    else t_loopInThisThread = this;
+
+    wakeupChannel_->setReadCallback(std::bind(&EventLoop::handleWakeup, this));
+    wakeupChannel_->enableReading();
+}
+
+EventLoop::~EventLoop()
+{
+    wakeupChannel_->disableAll();
+    close(wakeupFd_);
+    t_loopInThisThread = nullptr;
+}
+
+EventLoop* EventLoop::getEventLoopOfCurrentThread() { return t_loopInThisThread; }
+
+void EventLoop::loop()
+{
+    assert(!looping_);
+    assertInLoopThread();
+    looping_ = true;
+    quit_ = false;
+
+    while (!quit_)
+    {
+        activeChannels_.clear();
+        poller_->poll(10, &activeChannels_);
+        for (Channel* channel : activeChannels_) channel->handleEvent();
+        doPendingFunctors();
+    }
+
+    looping_ = false;
+}
+
+void EventLoop::quit()
+{
+    quit_ = true;
+    if (!isInLoopThread()) wakeup();
+}
+
+void EventLoop::updateChannel(Channel* channel)
+{
+    assert(channel->ownerLoop() == this);
+    assertInLoopThread();
+    poller_->updateChannel(channel);
+}
+
+void EventLoop::removeChannel(Channel* channel)
+{
+    assert(channel->ownerLoop() == this);
+    assertInLoopThread();
+    poller_->removeChannel(channel);
+}
+
+void EventLoop::wakeup()
+{
+    uint64_t one = 1;
+    ssize_t n = write(wakeupFd_, &one, sizeof(one));
+    if (n != sizeof(one)) perror("wakeup write failed");
+}
+
+void EventLoop::handleWakeup()
+{
+    uint64_t one = 0;
+    ssize_t n = read(wakeupFd_, &one, sizeof(one));
+    if (n != sizeof(one)) perror("wakeup read failed");
+}
+
+void EventLoop::runInLoop(Functor cb)
+{
+    if (isInLoopThread()) cb();
+    else queueInLoop(std::move(cb));
+}
+
+void EventLoop::queueInLoop(Functor cb)
+{
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        pendingFunctors_.push_back(std::move(cb));
+    }
+    if (!isInLoopThread() || callingPendingFunctors_) wakeup();
+}
+
+void EventLoop::doPendingFunctors()
+{
+    std::vector<Functor> functors;
+    callingPendingFunctors_ = true;
+
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        functors.swap(pendingFunctors_);
+    }
+
+    for (const Functor& functor : functors) functor();
+
+    callingPendingFunctors_ = false;
+}
+
+Channel::Channel(EventLoop* loop, int fd) : loop_(loop), fd_(fd), events_(kNoneEvent), revents_(kNoneEvent), addedToLoop_(false) {}
+
+void Channel::handleEvent()
+{
+    if ((revents_ & EPOLLHUP) && !(revents_ & EPOLLIN)) { if (closeCallback_) closeCallback_(); }
+    if (revents_ & EPOLLERR) { if (errorCallback_) errorCallback_(); }
+    if (revents_ & (EPOLLIN | EPOLLPRI)) { if (readCallback_) readCallback_(); }
+    if (revents_ & EPOLLOUT) { if (writeCallback_) writeCallback_(); }
+}
+
+void Channel::update() { loop_->updateChannel(this); }
+
+// ==================== 以上为阶段一完全复用代码，以下为阶段二新增核心类 ====================
+
+/************************* EventLoopThread类：one loop per thread 具体实现 *************************/
+class EventLoopThread
+{
+public:
+    using ThreadInitCallback = std::function<void(EventLoop*)>;
+
+    // 构造函数：可传入线程初始化回调（可选）
+    EventLoopThread(const ThreadInitCallback& cb = ThreadInitCallback())
+        : loop_(nullptr), exiting_(false), thread_(), mutex_(), cond_(), initCallback_(cb)
+    {}
+
+    // 析构函数：RAII管理线程生命周期
+    ~EventLoopThread()
+    {
+        exiting_ = true;
+        if (loop_ != nullptr)
+        {
+            loop_->quit(); // 退出子线程的EventLoop
+            thread_.join(); // 等待子线程结束
+        }
+    }
+
+    // 核心接口：启动线程，返回子线程的EventLoop指针（线程安全）
+    EventLoop* startLoop()
+    {
+        assert(!thread_.joinable());
+        // 启动子线程，执行threadFunc
+        thread_ = std::thread(&EventLoopThread::threadFunc, this);
+
+        // 【关键同步】等待子线程创建好EventLoop
+        EventLoop* loop = nullptr;
+        {
+            std::unique_lock<std::mutex> lock(mutex_);
+            // 条件变量：直到loop_不为空才继续执行
+            while (loop_ == nullptr) cond_.wait(lock);
+            loop = loop_;
+        }
+        return loop;
+    }
+
+private:
+    // 线程入口函数：在子线程中创建EventLoop并运行
+    void threadFunc()
+    {
+        EventLoop loop; // 子线程的EventLoop（one loop per thread）
+
+        // 执行线程初始化回调（如果有）
+        if (initCallback_) initCallback_(&loop);
+
+        // 【关键同步】通知主线程EventLoop已创建完成
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            loop_ = &loop;
+            cond_.notify_one();
+        }
+
+        // 启动子线程的事件循环（阻塞，直到quit）
+        loop.loop();
+
+        // loop退出后，清理指针
+        std::lock_guard<std::mutex> lock(mutex_);
+        loop_ = nullptr;
+    }
+
+    EventLoop* loop_;                // 子线程的EventLoop指针
+    bool exiting_;                   // 线程是否退出
+    std::thread thread_;             // 线程对象
+    std::mutex mutex_;               // 保护loop_的互斥锁
+    std::condition_variable cond_;   // 同步EventLoop创建的条件变量
+    ThreadInitCallback initCallback_;// 线程初始化回调
+};
+
+/************************* EventLoopThreadPool类：Sub Reactor线程池 *************************/
+class EventLoopThreadPool
+{
+public:
+    // 构造函数：传入mainLoop（主Reactor）
+    EventLoopThreadPool(EventLoop* baseLoop)
+        : baseLoop_(baseLoop), started_(false), numThreads_(0), next_(0)
+    {}
+
+    ~EventLoopThreadPool() = default;
+
+    // 设置线程池的线程数（必须在start()之前调用）
+    void setThreadNum(int numThreads) { numThreads_ = numThreads; }
+
+    // 核心接口：启动线程池
+    void start()
+    {
+        assert(!started_);
+        baseLoop_->assertInLoopThread(); // 必须在mainLoop线程启动
+
+        started_ = true;
+        // 创建numThreads_个EventLoopThread
+        for (int i = 0; i < numThreads_; ++i)
+        {
+            auto thread = std::make_unique<EventLoopThread>();
+            // 启动线程，获取子Loop指针
+            loops_.push_back(thread->startLoop());
+            threads_.push_back(std::move(thread));
+        }
+    }
+
+    // 核心接口：轮询获取下一个Sub Reactor（负载均衡）
+    EventLoop* getNextLoop()
+    {
+        baseLoop_->assertInLoopThread();
+        assert(started_);
+
+        EventLoop* loop = baseLoop_; // 默认返回mainLoop（线程数为0时）
+
+        if (!loops_.empty())
+        {
+            // 轮询算法：round-robin
+            loop = loops_[next_];
+            ++next_;
+            if (static_cast<size_t>(next_) >= loops_.size()) next_ = 0;
+        }
+        return loop;
+    }
+
+    // 获取所有Sub Reactor的指针列表
+    std::vector<EventLoop*> getAllLoops()
+    {
+        baseLoop_->assertInLoopThread();
+        assert(started_);
+        if (loops_.empty()) return {baseLoop_};
+        return loops_;
+    }
+
+private:
+    EventLoop* baseLoop_;                  // 主Reactor（mainLoop）
+    bool started_;                          // 线程池是否已启动
+    int numThreads_;                        // 线程池的线程数
+    int next_;                              // 轮询索引
+    std::vector<std::unique_ptr<EventLoopThread>> threads_; // 管理所有EventLoopThread
+    std::vector<EventLoop*> loops_;        // 所有Sub Reactor的指针列表
+};
+
+/************************* 阶段二测试程序：验证one loop per thread + 线程池 *************************/
+int main()
+{
+    // 1. 创建mainLoop（主Reactor，运行在主线程）
+    EventLoop mainLoop;
+    std::cout << "[Main] Main thread id: " << std::this_thread::get_id() << std::endl;
+    std::cout << "[Main] Main loop pointer: " << &mainLoop << std::endl << std::endl;
+
+    // 2. 创建Sub Reactor线程池
+    EventLoopThreadPool pool(&mainLoop);
+    pool.setThreadNum(3); // 设置3个子线程（3个Sub Reactor）
+    pool.start();          // 启动线程池
+
+    // 3. 往线程池提交10个任务，验证轮询分发和one loop per thread
+    for (int i = 0; i < 10; ++i)
+    {
+        // 轮询获取下一个Sub Reactor
+        EventLoop* nextLoop = pool.getNextLoop();
+        // 跨线程提交任务到Sub Reactor
+        nextLoop->runInLoop([nextLoop, i]() {
+            std::cout << "[Task " << i << "] Runs in thread id: " << std::this_thread::get_id() 
+                      << ", Loop pointer: " << nextLoop << std::endl;
+        });
+    }
+
+    // 4. 也可以往mainLoop提交任务
+    mainLoop.runInLoop([]() {
+        std::cout << std::endl << "[Main Task] Runs in main thread id: " << std::this_thread::get_id() << std::endl;
+    });
+
+    // 5. 运行2秒后退出
+    std::this_thread::sleep_for(std::chrono::seconds(2));
+    mainLoop.quit();
+
+    return 0;
+}

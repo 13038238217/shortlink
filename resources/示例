@@ -1,0 +1,683 @@
+#include <iostream>
+#include <vector>
+#include <map>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <cassert>
+#include <cstring>
+#include <unistd.h>
+#include <sys/epoll.h>
+#include <sys/eventfd.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <errno.h>
+
+// 前置声明，解决循环依赖
+class EventLoop;
+class Poller;
+
+/************************* 工具函数 *************************/
+// 设置fd为非阻塞+执行时关闭
+int setNonBlockAndCloseOnExec(int fd)
+{
+    int flags = fcntl(fd, F_GETFL, 0);
+    fcntl(fd, F_SETFL, flags | O_NONBLOCK | O_CLOEXEC);
+    return fd;
+}
+
+/************************* Channel类：事件处理器 *************************/
+class Channel
+{
+public:
+    // 事件回调类型定义
+    using EventCallback = std::function<void()>;
+    // 事件类型枚举（与epoll事件完全对齐）
+    static const int kNoneEvent = 0;
+    static const int kReadEvent = EPOLLIN | EPOLLPRI;
+    static const int kWriteEvent = EPOLLOUT;
+
+    Channel(EventLoop *loop, int fd)
+        : loop_(loop), fd_(fd), events_(kNoneEvent), revents_(kNoneEvent), addedToLoop_(false)
+    {
+    }
+
+    ~Channel() = default;
+
+    // 核心：事件就绪后，分发执行对应回调
+    void handleEvent()
+    {
+        // 对端关闭连接
+        if ((revents_ & EPOLLHUP) && !(revents_ & EPOLLIN))
+        {
+            if (closeCallback_)
+                closeCallback_();
+        }
+        // 错误事件
+        if (revents_ & EPOLLERR)
+        {
+            if (errorCallback_)
+                errorCallback_();
+        }
+        // 读事件
+        if (revents_ & (EPOLLIN | EPOLLPRI))
+        {
+            if (readCallback_)
+                readCallback_();
+        }
+        // 写事件
+        if (revents_ & EPOLLOUT)
+        {
+            if (writeCallback_)
+                writeCallback_();
+        }
+    }
+
+    // 设置各类事件回调
+    void setReadCallback(EventCallback cb) { readCallback_ = std::move(cb); }
+    void setWriteCallback(EventCallback cb) { writeCallback_ = std::move(cb); }
+    void setCloseCallback(EventCallback cb) { closeCallback_ = std::move(cb); }
+    void setErrorCallback(EventCallback cb) { errorCallback_ = std::move(cb); }
+
+    // 事件使能/禁用
+    void enableReading()
+    {
+        events_ |= kReadEvent;
+        update();
+    }
+    void enableWriting()
+    {
+        events_ |= kWriteEvent;
+        update();
+    }
+    void disableReading()
+    {
+        events_ &= ~kReadEvent;
+        update();
+    }
+    void disableWriting()
+    {
+        events_ &= ~kWriteEvent;
+        update();
+    }
+    void disableAll()
+    {
+        events_ = kNoneEvent;
+        update();
+    }
+
+    // 工具函数
+    int fd() const { return fd_; }
+    int events() const { return events_; }
+    void set_revents(int revt) { revents_ = revt; } // 给Poller设置就绪事件
+    bool isNoneEvent() const { return events_ == kNoneEvent; }
+    bool isWriting() const { return events_ & kWriteEvent; }
+    bool isReading() const { return events_ & kReadEvent; }
+    EventLoop *ownerLoop() { return loop_; }
+    bool addedToLoop() const { return addedToLoop_; }
+    void setAddedToLoop(bool added) { addedToLoop_ = added; }
+
+private:
+    // 更新Channel到Poller，事件变更时调用
+    void update();
+
+    EventLoop *loop_;  // 所属的EventLoop
+    const int fd_;     // 管理的fd
+    int events_;       // 感兴趣的事件
+    int revents_;      // epoll返回的就绪事件
+    bool addedToLoop_; // 是否已经注册到Loop中
+
+    // 事件回调函数
+    EventCallback readCallback_;
+    EventCallback writeCallback_;
+    EventCallback closeCallback_;
+    EventCallback errorCallback_;
+};
+
+/************************* Poller抽象基类：IO多路复用抽象 *************************/
+class Poller
+{
+public:
+    using ChannelList = std::vector<Channel *>;
+
+    Poller(EventLoop *loop) : ownerLoop_(loop) {}
+    virtual ~Poller() = default;
+
+    // 核心接口：监听事件，返回就绪的Channel
+    virtual void poll(int timeoutMs, ChannelList *activeChannels) = 0;
+    // 核心接口：更新Channel的事件监听
+    virtual void updateChannel(Channel *channel) = 0;
+    // 核心接口：移除Channel，停止监听
+    virtual void removeChannel(Channel *channel) = 0;
+
+    // 判断当前Channel是否在Poller中
+    virtual bool hasChannel(Channel *channel) const
+    {
+        auto it = channels_.find(channel->fd());
+        return it != channels_.end() && it->second == channel;
+    }
+
+    // 工厂方法：创建默认的Poller（这里默认epoll实现）
+    static std::unique_ptr<Poller> newDefaultPoller(EventLoop *loop);
+
+protected:
+    using ChannelMap = std::map<int, Channel *>;
+    ChannelMap channels_;  // fd -> Channel的映射，管理所有注册的Channel
+    EventLoop *ownerLoop_; // 所属的EventLoop
+};
+
+/************************* EPollPoller类：epoll具体实现 *************************/
+class EPollPoller : public Poller
+{
+public:
+    EPollPoller(EventLoop *loop);
+    ~EPollPoller() override;
+
+    // 重写核心接口
+    void poll(int timeoutMs, ChannelList *activeChannels) override;
+    void updateChannel(Channel *channel) override;
+    void removeChannel(Channel *channel) override;
+
+private:
+    static const int kInitEventListSize = 16; // epoll事件数组初始大小
+    // 更新epoll事件（EPOLL_CTL_ADD/MOD/DEL）
+    void update(int operation, Channel *channel);
+    // 填充就绪的Channel
+    void fillActiveChannels(int numEvents, ChannelList *activeChannels) const;
+
+    int epollfd_; // epoll句柄
+    using EventList = std::vector<struct epoll_event>;
+    EventList events_; // 存储epoll_wait返回的就绪事件
+};
+
+// EPollPoller实现
+EPollPoller::EPollPoller(EventLoop *loop)
+    : Poller(loop), epollfd_(epoll_create1(EPOLL_CLOEXEC)), events_(kInitEventListSize)
+{
+    if (epollfd_ < 0)
+    {
+        perror("epoll_create1 failed");
+        exit(EXIT_FAILURE);
+    }
+}
+
+EPollPoller::~EPollPoller()
+{
+    close(epollfd_);
+}
+
+void EPollPoller::poll(int timeoutMs, ChannelList *activeChannels)
+{
+    // 核心：等待事件就绪
+    int numEvents = epoll_wait(epollfd_, &*events_.begin(), static_cast<int>(events_.size()), timeoutMs);
+    int savedErrno = errno;
+
+    if (numEvents > 0)
+    {
+        fillActiveChannels(numEvents, activeChannels);
+        // 事件数组满了，扩容
+        if (static_cast<size_t>(numEvents) == events_.size())
+        {
+            events_.resize(events_.size() * 2);
+        }
+    }
+    else if (numEvents == 0)
+    {
+        // 超时，无事件
+    }
+    else
+    {
+        // 被信号中断，不报错
+        if (savedErrno != EINTR)
+        {
+            errno = savedErrno;
+            perror("epoll_wait failed");
+        }
+    }
+}
+
+void EPollPoller::updateChannel(Channel *channel)
+{
+    const int fd = channel->fd();
+    if (!channel->addedToLoop())
+    {
+        // 新增Channel
+        update(EPOLL_CTL_ADD, channel);
+        channel->setAddedToLoop(true);
+        channels_[fd] = channel;
+    }
+    else
+    {
+        // 修改已有Channel的事件
+        if (channel->isNoneEvent())
+        {
+            // 无感兴趣事件，直接删除
+            update(EPOLL_CTL_DEL, channel);
+            channel->setAddedToLoop(false);
+            channels_.erase(fd);
+        }
+        else
+        {
+            update(EPOLL_CTL_MOD, channel);
+        }
+    }
+}
+
+void EPollPoller::removeChannel(Channel *channel)
+{
+    int fd = channel->fd();
+    update(EPOLL_CTL_DEL, channel);
+    channel->setAddedToLoop(false);
+    channels_.erase(fd);
+}
+
+void EPollPoller::update(int operation, Channel *channel)
+{
+    struct epoll_event event;
+    memset(&event, 0, sizeof(event));
+    event.events = channel->events();
+    event.data.ptr = channel; // 把Channel指针存到epoll事件里，就绪后直接取
+    int fd = channel->fd();
+
+    if (epoll_ctl(epollfd_, operation, fd, &event) < 0)
+    {
+        perror("epoll_ctl failed");
+    }
+}
+
+void EPollPoller::fillActiveChannels(int numEvents, ChannelList *activeChannels) const
+{
+    for (int i = 0; i < numEvents; ++i)
+    {
+        Channel *channel = static_cast<Channel *>(events_[i].data.ptr);
+        channel->set_revents(events_[i].events);
+        activeChannels->push_back(channel);
+    }
+}
+
+// Poller工厂方法实现
+std::unique_ptr<Poller> Poller::newDefaultPoller(EventLoop *loop)
+{
+    return std::make_unique<EPollPoller>(loop);
+}
+
+/************************* EventLoop类：事件循环核心 *************************/
+class EventLoop
+{
+public:
+    using Functor = std::function<void()>;
+
+    EventLoop();
+    ~EventLoop();
+
+    // 核心：启动事件循环
+    void loop();
+    // 核心：退出事件循环
+    void quit();
+
+    // 核心：更新/移除Channel（给Channel调用）
+    void updateChannel(Channel *channel);
+    void removeChannel(Channel *channel);
+
+    // 核心：判断当前线程是否是Loop所属线程
+    bool isInLoopThread() const { return threadId_ == std::this_thread::get_id(); }
+    // 断言：必须在Loop所属线程执行
+    void assertInLoopThread()
+    {
+        if (!isInLoopThread())
+        {
+            perror("EventLoop: not in loop thread");
+            exit(EXIT_FAILURE);
+        }
+    }
+
+    // 核心：在Loop线程执行回调（为阶段二多线程做铺垫，单线程也可正常使用）
+    void runInLoop(Functor cb);
+    // 核心：把回调放入队列，唤醒Loop线程执行
+    void queueInLoop(Functor cb);
+
+    // 核心：唤醒Loop线程
+    void wakeup();
+
+    // 获取当前线程的EventLoop（one loop per thread核心接口）
+    static EventLoop *getEventLoopOfCurrentThread();
+
+private:
+    // 处理wakeupfd的读事件
+    void handleWakeup();
+    // 执行pending队列里的回调
+    void doPendingFunctors();
+
+    using ChannelList = std::vector<Channel *>;
+
+    bool looping_;                           // 循环是否正在运行
+    bool quit_;                              // 是否退出循环
+    bool callingPendingFunctors_;            // 是否正在执行pending回调
+    const std::thread::id threadId_;         // 绑定的线程ID
+    std::unique_ptr<Poller> poller_;         // IO多路复用器
+    int wakeupFd_;                           // 唤醒用的eventfd
+    std::unique_ptr<Channel> wakeupChannel_; // 管理wakeupFd的Channel
+    ChannelList activeChannels_;             // 本次循环就绪的Channel
+    std::mutex mutex_;                       // 保护pendingFunctors_的线程安全
+    std::vector<Functor> pendingFunctors_;   // 待执行的回调队列
+};
+
+// 线程局部变量：每个线程有且仅有一个EventLoop指针
+__thread EventLoop *t_loopInThisThread = nullptr;
+
+// EventLoop实现
+EventLoop::EventLoop()
+    : looping_(false), quit_(false), callingPendingFunctors_(false),
+      threadId_(std::this_thread::get_id()), poller_(Poller::newDefaultPoller(this)),
+      wakeupFd_(eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC)),
+      wakeupChannel_(std::make_unique<Channel>(this, wakeupFd_))
+{
+    // one loop per thread核心校验：一个线程只能创建一个EventLoop
+    if (t_loopInThisThread)
+    {
+        perror("Another EventLoop exists in this thread");
+        exit(EXIT_FAILURE);
+    }
+    else
+    {
+        t_loopInThisThread = this;
+    }
+
+    // 设置wakeupfd的读回调，处理唤醒事件
+    wakeupChannel_->setReadCallback(std::bind(&EventLoop::handleWakeup, this));
+    wakeupChannel_->enableReading();
+}
+
+EventLoop::~EventLoop()
+{
+    wakeupChannel_->disableAll();
+    close(wakeupFd_);
+    t_loopInThisThread = nullptr;
+}
+
+EventLoop *EventLoop::getEventLoopOfCurrentThread()
+{
+    return t_loopInThisThread;
+}
+
+void EventLoop::loop()
+{
+    assert(!looping_);
+    assertInLoopThread();
+    looping_ = true;
+    quit_ = false;
+
+    // 事件循环主逻辑
+    while (!quit_)
+    {
+        activeChannels_.clear();
+        // 1. 等待事件就绪，超时时间10ms
+        poller_->poll(10, &activeChannels_);
+        // 2. 分发处理就绪事件
+        for (Channel *channel : activeChannels_)
+        {
+            channel->handleEvent();
+        }
+        // 3. 执行pending队列里的异步回调
+        doPendingFunctors();
+    }
+
+    looping_ = false;
+}
+
+void EventLoop::quit()
+{
+    quit_ = true;
+    // 如果不在Loop线程，需要唤醒，否则loop不会退出
+    if (!isInLoopThread())
+    {
+        wakeup();
+    }
+}
+
+void EventLoop::updateChannel(Channel *channel)
+{
+    assert(channel->ownerLoop() == this);
+    assertInLoopThread();
+    poller_->updateChannel(channel);
+}
+
+void EventLoop::removeChannel(Channel *channel)
+{
+    assert(channel->ownerLoop() == this);
+    assertInLoopThread();
+    poller_->removeChannel(channel);
+}
+
+void EventLoop::wakeup()
+{
+    uint64_t one = 1;
+    ssize_t n = write(wakeupFd_, &one, sizeof(one));
+    if (n != sizeof(one))
+    {
+        perror("wakeup write failed");
+    }
+}
+
+void EventLoop::handleWakeup()
+{
+    uint64_t one = 0;
+    ssize_t n = read(wakeupFd_, &one, sizeof(one));
+    if (n != sizeof(one))
+    {
+        perror("wakeup read failed");
+    }
+}
+
+void EventLoop::runInLoop(Functor cb)
+{
+    if (isInLoopThread())
+    {
+        // 当前就是Loop线程，直接执行
+        cb();
+    }
+    else
+    {
+        // 跨线程，放入队列，唤醒Loop执行
+        queueInLoop(std::move(cb));
+    }
+}
+
+void EventLoop::queueInLoop(Functor cb)
+{
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        pendingFunctors_.push_back(std::move(cb));
+    }
+    // 不在Loop线程，或者正在执行pending回调，需要唤醒
+    if (!isInLoopThread() || callingPendingFunctors_)
+    {
+        wakeup();
+    }
+}
+
+void EventLoop::doPendingFunctors()
+{
+    std::vector<Functor> functors;
+    callingPendingFunctors_ = true;
+
+    // 用swap减少锁的持有时间，避免阻塞其他线程提交任务
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        functors.swap(pendingFunctors_);
+    }
+
+    for (const Functor &functor : functors)
+    {
+        functor();
+    }
+
+    callingPendingFunctors_ = false;
+}
+
+// Channel的update方法实现（必须放在EventLoop后面，因为依赖EventLoop的updateChannel）
+void Channel::update()
+{
+    loop_->updateChannel(this);
+}
+
+/************************* EchoServer类：单线程回显服务 *************************/
+class EchoServer
+{
+public:
+    EchoServer(EventLoop *loop, int port)
+        : loop_(loop), port_(port), listenFd_(socket(AF_INET, SOCK_STREAM, 0))
+    {
+        if (listenFd_ < 0)
+        {
+            perror("socket create failed");
+            exit(EXIT_FAILURE);
+        }
+        setNonBlockAndCloseOnExec(listenFd_);
+
+        // 地址复用
+        int opt = 1;
+        setsockopt(listenFd_, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+
+        // 绑定地址
+        struct sockaddr_in addr;
+        memset(&addr, 0, sizeof(addr));
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_ANY);
+        addr.sin_port = htons(port_);
+
+        if (bind(listenFd_, (struct sockaddr *)&addr, sizeof(addr)) < 0)
+        {
+            perror("bind failed");
+            exit(EXIT_FAILURE);
+        }
+
+        // 创建监听Channel
+        acceptChannel_ = std::make_unique<Channel>(loop_, listenFd_);
+        acceptChannel_->setReadCallback(std::bind(&EchoServer::handleAccept, this));
+    }
+
+    ~EchoServer()
+    {
+        close(listenFd_);
+    }
+
+    // 启动服务
+    void start()
+    {
+        if (listen(listenFd_, 1024) < 0)
+        {
+            perror("listen failed");
+            exit(EXIT_FAILURE);
+        }
+        // 开启监听fd的读事件
+        acceptChannel_->enableReading();
+        std::cout << "EchoServer start, listen on port " << port_ << std::endl;
+    }
+
+private:
+    // 处理新连接
+    void handleAccept()
+    {
+        struct sockaddr_in clientAddr;
+        socklen_t clientAddrLen = sizeof(clientAddr);
+        int connFd = accept4(listenFd_, (struct sockaddr *)&clientAddr, &clientAddrLen, SOCK_NONBLOCK | SOCK_CLOEXEC);
+
+        if (connFd >= 0)
+        {
+            std::cout << "New connection from " << inet_ntoa(clientAddr.sin_addr) << ":" << ntohs(clientAddr.sin_port) << ", fd = " << connFd << std::endl;
+            // 创建连接对应的Channel
+            std::shared_ptr<Channel> connChannel = std::make_shared<Channel>(loop_, connFd);
+            // 保存Channel，避免析构
+            connections_[connFd] = connChannel;
+
+            // 设置回调
+            connChannel->setReadCallback(std::bind(&EchoServer::handleRead, this, connChannel));
+            connChannel->setCloseCallback(std::bind(&EchoServer::handleClose, this, connChannel));
+            connChannel->setErrorCallback(std::bind(&EchoServer::handleError, this, connChannel));
+
+            // 开启读事件
+            connChannel->enableReading();
+        }
+        else
+        {
+            // 处理EAGAIN，非阻塞accept无新连接
+            if (errno != EAGAIN && errno != EWOULDBLOCK)
+            {
+                perror("accept failed");
+            }
+        }
+    }
+
+    // 处理读事件，回显数据
+    void handleRead(std::shared_ptr<Channel> channel)
+    {
+        char buf[1024] = {0};
+        int fd = channel->fd();
+        ssize_t n = read(fd, buf, sizeof(buf));
+
+        if (n > 0)
+        {
+            std::cout << "Recv from fd " << fd << ": " << buf << std::endl;
+            // 回显数据
+            write(fd, buf, n);
+        }
+        else if (n == 0)
+        {
+            // 对端关闭连接
+            handleClose(channel);
+        }
+        else
+        {
+            // 非阻塞读无数据
+            if (errno != EAGAIN && errno != EWOULDBLOCK)
+            {
+                perror("read failed");
+                handleError(channel);
+            }
+        }
+    }
+
+    // 处理连接关闭
+    void handleClose(std::shared_ptr<Channel> channel)
+    {
+        int fd = channel->fd();
+        std::cout << "Connection closed, fd = " << fd << std::endl;
+        // 移除Channel
+        channel->disableAll();
+        loop_->removeChannel(channel.get());
+        close(fd);
+        connections_.erase(fd);
+    }
+
+    // 处理错误
+    void handleError(std::shared_ptr<Channel> channel)
+    {
+        int fd = channel->fd();
+        std::cerr << "Error occurred on fd = " << fd << std::endl;
+        handleClose(channel);
+    }
+
+    EventLoop *loop_;
+    int port_;
+    int listenFd_;
+    std::unique_ptr<Channel> acceptChannel_;
+    std::map<int, std::shared_ptr<Channel>> connections_; // 管理所有连接
+};
+
+/************************* 主函数 *************************/
+int main()
+{
+    // 创建EventLoop（主线程的唯一Reactor）
+    EventLoop loop;
+    // 创建EchoServer，监听8888端口
+    EchoServer server(&loop, 8888);
+    // 启动服务
+    server.start();
+    // 启动事件循环（阻塞，直到quit）
+    loop.loop();
+
+    return 0;
+}
