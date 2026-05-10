@@ -1,0 +1,22 @@
+# 编译生成的文件
+build/
+bin/
+obj/
+*.o
+*.out
+*.a
+*.so
+
+# VSCode配置文件
+.vscode/
+*.code-workspace
+
+# 临时文件
+*.log
+*.tmp
+*.swp
+*~
+
+# 系统文件
+.DS_Store
+Thumbs.db

@@ -1,1 +1,1 @@
-/usr/bin/c++ -g CMakeFiles/main.dir/main.cc.o CMakeFiles/main.dir/Channel.cc.o CMakeFiles/main.dir/EchoServer.cc.o CMakeFiles/main.dir/EPollPoller.cc.o CMakeFiles/main.dir/EventLoop.cc.o CMakeFiles/main.dir/Poller.cc.o -o ../bin/main 
+/usr/bin/g++ -g CMakeFiles/main.dir/main.cc.o CMakeFiles/main.dir/Channel.cc.o CMakeFiles/main.dir/EchoServer.cc.o CMakeFiles/main.dir/EPollPoller.cc.o CMakeFiles/main.dir/EventLoop.cc.o CMakeFiles/main.dir/Poller.cc.o -o ../bin/main 
