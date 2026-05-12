@@ -1,1 +1,20 @@
-add_executable(main main.cc Channel.cc EchoServer.cc EPollPoller.cc EventLoop.cc Poller.cc)
+add_executable(
+    main 
+    main.cc 
+    Channel.cc 
+    EPollPoller.cc 
+    EventLoop.cc 
+    Poller.cc 
+    EventLoopThread.cc 
+    EventLoopThreadPool.cc
+)
+add_executable(
+    tlym 
+    tlym.cc 
+    Channel.cc 
+    EPollPoller.cc 
+    EventLoop.cc 
+    Poller.cc 
+    EventLoopThread.cc 
+    EventLoopThreadPool.cc
+)
