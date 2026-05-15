@@ -51,8 +51,7 @@ void Channel::handleEvent()
     
     // 读事件（EPOLLIN普通数据 | EPOLLPRI紧急数据）
     if (revents_ & (EPOLLIN | EPOLLPRI))
-    {
-        if (readCallback_)
+    {        if (readCallback_)
             readCallback_();
     }
     

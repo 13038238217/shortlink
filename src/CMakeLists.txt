@@ -7,14 +7,5 @@ add_executable(
     Poller.cc 
     EventLoopThread.cc 
     EventLoopThreadPool.cc
-)
-add_executable(
-    tlym 
-    tlym.cc 
-    Channel.cc 
-    EPollPoller.cc 
-    EventLoop.cc 
-    Poller.cc 
-    EventLoopThread.cc 
-    EventLoopThreadPool.cc
+    EchoServer.cc
 )

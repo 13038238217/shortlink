@@ -59,7 +59,7 @@ EventLoop *EventLoopThread::startLoop()
  */
 void EventLoopThread::threadFunc()
 {
-    EventLoop loop;  // 在栈上创建 EventLoop 对象
+    EventLoop loop;  // 在子线程的在栈上创建 EventLoop 对象
 
     // 如果设置了初始化回调，则调用它
     if (initCallback_)

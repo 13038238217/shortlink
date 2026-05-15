@@ -18,9 +18,39 @@
                     "description": "Enable pretty-printing for gdb",
                     "text": "-enable-pretty-printing",
                     "ignoreFailures": true
+                },
+                {
+                    "description": "Skip C++ standard library functions",
+                    "text": "skip -gfunction std::*",
+                    "ignoreFailures": true
+                },
+                {
+                    "description": "Skip C++ standard library headers",
+                    "text": "skip -gfi /usr/include/c++/*",
+                    "ignoreFailures": true
+                },
+                {
+                    "description": "Skip system libraries",
+                    "text": "skip -gfi /usr/lib/*",
+                    "ignoreFailures": true
+                },
+                {
+                    "description": "Skip system shared libraries",
+                    "text": "skip -gfi /lib/x86_64-linux-gnu/*",
+                    "ignoreFailures": true
+                },
+                {
+                    "description": "Skip system architecture-specific headers",
+                    "text": "skip -gfi /usr/include/x86_64-linux-gnu/*",
+                    "ignoreFailures": true
+                },
+                {
+                    "description": "Disable stepping into system functions",
+                    "text": "set step-mode off",
+                    "ignoreFailures": true
                 }
             ],
             "preLaunchTask": "build"
-        },
+        }
     ]
 }

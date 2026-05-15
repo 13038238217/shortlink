@@ -35,6 +35,7 @@ void EventLoopThreadPool::setThreadNum(int numThreads)
  *
  * 创建并启动 numThreads_ 个 EventLoopThread，每个线程内部创建一个 EventLoop，
  * 并将这些 EventLoop 的指针收集到 loops_ 向量中。
+ * 开始后子线程就已经开始loop里epollwait了
  *
  * @note 必须在主线程调用，且只能调用一次
  */
