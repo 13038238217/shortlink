@@ -2,7 +2,7 @@
 /**
  * @file EPollPoller.cc
  * @brief EPollPoller类的实现文件
- * 
+ *
  * 基于Linux epoll机制实现IO多路复用，提供高效的事件监听和分发能力
  */
 
@@ -14,13 +14,13 @@
 
 /**
  * @brief EPollPoller构造函数
- * 
+ *
  * 创建epoll实例并初始化事件数组
  * @param loop 所属的EventLoop指针
  */
-EPollPoller::EPollPoller(EventLoop *loop) 
-    : Poller(loop), 
-      epollfd_(epoll_create1(EPOLL_CLOEXEC)), 
+EPollPoller::EPollPoller(EventLoop *loop)
+    : Poller(loop),
+      epollfd_(epoll_create1(EPOLL_CLOEXEC)),
       events_(kInitEventListSize)
 {
     if (epollfd_ < 0)
@@ -32,7 +32,7 @@ EPollPoller::EPollPoller(EventLoop *loop)
 
 /**
  * @brief EPollPoller析构函数
- * 
+ *
  * 关闭epoll文件描述符，释放系统资源
  */
 EPollPoller::~EPollPoller()
@@ -42,7 +42,7 @@ EPollPoller::~EPollPoller()
 
 /**
  * @brief 等待IO事件就绪
- * 
+ *
  * @param timeoutMs 超时时间（毫秒）
  * @param activeChannels 输出参数，存储就绪的Channel
  */
@@ -76,7 +76,7 @@ void EPollPoller::poll(int timeoutMs, ChannelList *activeChannels)
 
 /**
  * @brief 更新Channel的事件监听
- * 
+ *
  * 根据Channel状态选择EPOLL_CTL_ADD/MOD/DEL操作
  * @param channel 要更新的Channel指针
  */
@@ -110,7 +110,7 @@ void EPollPoller::updateChannel(Channel *channel)
 
 /**
  * @brief 移除Channel的事件监听
- * 
+ *
  * @param channel 要移除的Channel指针
  */
 void EPollPoller::removeChannel(Channel *channel)
@@ -123,26 +123,26 @@ void EPollPoller::removeChannel(Channel *channel)
 
 /**
  * @brief 执行epoll_ctl操作
- * 
+ *
  * @param operation EPOLL_CTL_ADD/MOD/DEL
  * @param channel 目标Channel
  */
 void EPollPoller::update(int operation, Channel *channel)
 {
     epoll_event event{};
-    event.events = channel->events();
+    event.events = channel->events() | EPOLLET;
     event.data.ptr = channel;
     int fd = channel->fd();
 
     if (epoll_ctl(epollfd_, operation, fd, &event) < 0)
     {
-        std::cerr << "epoll_ctl "<< operation <<"failed:"<< strerror(errno) << std::endl;
+        std::cerr << "epoll_ctl " << operation << "failed:" << strerror(errno) << std::endl;
     }
 }
 
 /**
  * @brief 填充就绪的Channel列表
- * 
+ *
  * @param numEvents 就绪事件数量
  * @param activeChannels 输出参数
  */

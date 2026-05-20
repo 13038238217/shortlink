@@ -8,4 +8,7 @@ add_executable(
     EventLoopThread.cc 
     EventLoopThreadPool.cc
     EchoServer.cc
+    Buffer.cc
+    TcpConnection.cc
+    SocketUtils.cc
 )
