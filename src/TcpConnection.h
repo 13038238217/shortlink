@@ -18,7 +18,7 @@ class TcpConnection : public std::enable_shared_from_this<TcpConnection>
 public:
     /// 连接建立回调类型
     /// @param shared_from_this() 指向当前连接的智能指针
-    using ConnectionCallback = std::function<void()>;
+    using ConnectionCallback = std::function<void(const std::shared_ptr<TcpConnection> &)>;
 
     /// 消息到达回调类型
     /// @param shared_from_this() 指向当前连接的智能指针

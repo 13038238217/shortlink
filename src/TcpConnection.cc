@@ -20,7 +20,8 @@ TcpConnection::TcpConnection(EventLoop *loop, int fd, const std::string &name)
       channel_(std::make_unique<Channel>(loop, fd))
 {
     // 设置 Channel 的事件回调函数
-    channel_->setReadCallback(std::bind(&TcpConnection::handleRead, this));
+    channel_->setReadCallback([this]()
+                              { handleRead(); });
     channel_->setWriteCallback(std::bind(&TcpConnection::handleWrite, this));
     channel_->setCloseCallback(std::bind(&TcpConnection::handleClose, this));
     channel_->setErrorCallback(std::bind(&TcpConnection::handleError, this));
@@ -54,7 +55,7 @@ void TcpConnection::connectionEstablished()
 
     // 触发连接建立回调
     if (connectionCallback_)
-        connectionCallback_();
+        connectionCallback_(shared_from_this());
 }
 
 /// 连接销毁时调用
@@ -67,13 +68,13 @@ void TcpConnection::connectionEstablished()
 void TcpConnection::connnectDestroyed()
 {
     loop_->assertInLoopThread();
-    if (state_ == kConnected)
+    if (state_ != kDisconnected)
     {
         setState(kDisconnected);
         channel_->disableAll();
-        if (connectionCallback_)
-            connectionCallback_();
     }
+    if (connectionCallback_)
+        connectionCallback_(shared_from_this());
 }
 
 /// 发送数据（线程安全）
@@ -314,44 +315,48 @@ void TcpConnection::handleWrite()
     // 检查是否注册了写事件（防止重复处理）
     if (channel_->isWriting())
     {
-        // 从输出缓冲区读取数据并写入 socket
-        // peek() 获取可读数据起始地址，readableBytes() 获取数据长度
-        ssize_t n = write(fd_, outputBuffer_.peek(), outputBuffer_.readableBytes());
-
-        if (n > 0)
+        // ET模式下必须循环写，直到缓冲区为空或遇到EAGAIN
+        while (outputBuffer_.readableBytes() > 0)
         {
-            // 成功写入 n 字节，从缓冲区中移除已发送的数据
-            outputBuffer_.retrieve(n);
+            // 从输出缓冲区读取数据并写入 socket
+            ssize_t n = write(fd_, outputBuffer_.peek(), outputBuffer_.readableBytes());
 
-            // 检查输出缓冲区是否已清空
-            if (outputBuffer_.readableBytes() == 0)
+            if (n > 0)
             {
-                // 缓冲区为空，关闭写事件监听（避免不必要的事件触发）
-                channel_->disableWriting();
-
-                // 触发写完成回调（通知上层数据已全部发送）
-                if (writeCompleteCallback_)
-                {
-                    writeCompleteCallback_(shared_from_this());
-                }
-
-                // 如果连接正在断开中（shutdown() 已调用），此时可以真正关闭写端
-                if (state_ == kDisconnecting)
-                {
-                    shutdownInLoop();
-                }
+                // 成功写入 n 字节，从缓冲区中移除已发送的数据
+                outputBuffer_.retrieve(n);
             }
-            // 如果缓冲区还有数据，保持写事件监听，等待下次可写时继续发送
-        }
-        else
-        {
-            if (errno != EAGAIN && errno != EWOULDBLOCK)
+            else
             {
-                // write 失败，记录错误日志
-                // 注意：EAGAIN/EWOULDBLOCK 是正常的非阻塞 IO 状态，不应视为错误
-                std::cerr << "write 失败:" << std::strerror(errno) << std::endl;
+                // EAGAIN/EWOULDBLOCK表示发送缓冲区已满，退出循环等待下次触发
+                if (errno != EAGAIN && errno != EWOULDBLOCK)
+                {
+                    // write 失败，记录错误日志
+                    std::cerr << "write 失败:" << std::strerror(errno) << std::endl;
+                }
+                break;
             }
         }
+
+        // 检查输出缓冲区是否已清空
+        if (outputBuffer_.readableBytes() == 0)
+        {
+            // 缓冲区为空，关闭写事件监听（避免不必要的事件触发）
+            channel_->disableWriting();
+
+            // 触发写完成回调（通知上层数据已全部发送）
+            if (writeCompleteCallback_)
+            {
+                writeCompleteCallback_(shared_from_this());
+            }
+
+            // 如果连接正在断开中（shutdown() 已调用），此时可以真正关闭写端
+            if (state_ == kDisconnecting)
+            {
+                shutdownInLoop();
+            }
+        }
+        // 如果缓冲区还有数据（遇到EAGAIN），保持写事件监听，等待下次可写时继续发送
     }
 }
 
