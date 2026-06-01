@@ -1,0 +1,1518 @@
+#include <iostream>
+#include <vector>
+#include <map>
+#include <set>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <condition_variable>
+#include <thread>
+#include <cassert>
+#include <cstring>
+#include <unistd.h>
+#include <sys/epoll.h>
+#include <sys/eventfd.h>
+#include <sys/timerfd.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <errno.h>
+#include <algorithm>
+#include <chrono>
+#include <sys/uio.h>
+#include <random>
+#include <atomic>
+
+// 全局时间工具
+using Timestamp = std::chrono::steady_clock::time_point;
+inline Timestamp now() { return std::chrono::steady_clock::now(); }
+inline int64_t timeDiffMs(Timestamp a, Timestamp b)
+{
+    return std::chrono::duration_cast<std::chrono::milliseconds>(a - b).count();
+}
+
+// 前置声明
+class EventLoop;
+class Poller;
+class TcpConnection;
+class Timer;
+class TimerQueue;
+
+/************************* 工具函数 *************************/
+int setNonBlockAndCloseOnExec(int fd)
+{
+    int flags = fcntl(fd, F_GETFL, 0);
+    fcntl(fd, F_SETFL, flags | O_NONBLOCK | O_CLOEXEC);
+    return fd;
+}
+
+/************************* Channel类（完全复用） *************************/
+class Channel
+{
+public:
+    using EventCallback = std::function<void()>;
+    static const int kNoneEvent = 0;
+    static const int kReadEvent = EPOLLIN | EPOLLPRI;
+    static const int kWriteEvent = EPOLLOUT;
+
+    Channel(EventLoop *loop, int fd);
+    ~Channel() = default;
+
+    void handleEvent();
+    void setReadCallback(EventCallback cb) { readCallback_ = std::move(cb); }
+    void setWriteCallback(EventCallback cb) { writeCallback_ = std::move(cb); }
+    void setCloseCallback(EventCallback cb) { closeCallback_ = std::move(cb); }
+    void setErrorCallback(EventCallback cb) { errorCallback_ = std::move(cb); }
+
+    void enableReading()
+    {
+        events_ |= kReadEvent;
+        update();
+    }
+    void enableWriting()
+    {
+        events_ |= kWriteEvent;
+        update();
+    }
+    void disableReading()
+    {
+        events_ &= ~kReadEvent;
+        update();
+    }
+    void disableWriting()
+    {
+        events_ &= ~kWriteEvent;
+        update();
+    }
+    void disableAll()
+    {
+        events_ = kNoneEvent;
+        update();
+    }
+
+    int fd() const { return fd_; }
+    int events() const { return events_; }
+    void set_revents(int revt) { revents_ = revt; }
+    bool isNoneEvent() const { return events_ == kNoneEvent; }
+    bool isWriting() const { return events_ & kWriteEvent; }
+    bool isReading() const { return events_ & kReadEvent; }
+    EventLoop *ownerLoop() { return loop_; }
+    bool addedToLoop() const { return addedToLoop_; }
+    void setAddedToLoop(bool added) { addedToLoop_ = added; }
+
+private:
+    void update();
+
+    EventLoop *loop_;
+    const int fd_;
+    int events_;
+    int revents_;
+    bool addedToLoop_;
+
+    EventCallback readCallback_;
+    EventCallback writeCallback_;
+    EventCallback closeCallback_;
+    EventCallback errorCallback_;
+};
+
+/************************* Poller/EPollPoller类（完全复用） *************************/
+class Poller
+{
+public:
+    using ChannelList = std::vector<Channel *>;
+
+    Poller(EventLoop *loop) : ownerLoop_(loop) {}
+    virtual ~Poller() = default;
+
+    virtual void poll(int timeoutMs, ChannelList *activeChannels) = 0;
+    virtual void updateChannel(Channel *channel) = 0;
+    virtual void removeChannel(Channel *channel) = 0;
+
+    virtual bool hasChannel(Channel *channel) const
+    {
+        auto it = channels_.find(channel->fd());
+        return it != channels_.end() && it->second == channel;
+    }
+
+    static std::unique_ptr<Poller> newDefaultPoller(EventLoop *loop);
+
+protected:
+    using ChannelMap = std::map<int, Channel *>;
+    ChannelMap channels_;
+    EventLoop *ownerLoop_;
+};
+
+class EPollPoller : public Poller
+{
+public:
+    EPollPoller(EventLoop *loop);
+    ~EPollPoller() override;
+
+    void poll(int timeoutMs, ChannelList *activeChannels) override;
+    void updateChannel(Channel *channel) override;
+    void removeChannel(Channel *channel) override;
+
+private:
+    static const int kInitEventListSize = 16;
+    void update(int operation, Channel *channel);
+    void fillActiveChannels(int numEvents, ChannelList *activeChannels) const;
+
+    int epollfd_;
+    using EventList = std::vector<struct epoll_event>;
+    EventList events_;
+};
+
+EPollPoller::EPollPoller(EventLoop *loop)
+    : Poller(loop), epollfd_(epoll_create1(EPOLL_CLOEXEC)), events_(kInitEventListSize)
+{
+    if (epollfd_ < 0)
+    {
+        perror("epoll_create1 failed");
+        exit(EXIT_FAILURE);
+    }
+}
+
+EPollPoller::~EPollPoller() { close(epollfd_); }
+
+void EPollPoller::poll(int timeoutMs, ChannelList *activeChannels)
+{
+    int numEvents = epoll_wait(epollfd_, &*events_.begin(), static_cast<int>(events_.size()), timeoutMs);
+    int savedErrno = errno;
+
+    if (numEvents > 0)
+    {
+        fillActiveChannels(numEvents, activeChannels);
+        if (static_cast<size_t>(numEvents) == events_.size())
+            events_.resize(events_.size() * 2);
+    }
+    else if (numEvents == 0)
+    {
+    }
+    else
+    {
+        if (savedErrno != EINTR)
+        {
+            errno = savedErrno;
+            perror("epoll_wait failed");
+        }
+    }
+}
+
+void EPollPoller::updateChannel(Channel *channel)
+{
+    const int fd = channel->fd();
+    if (!channel->addedToLoop())
+    {
+        update(EPOLL_CTL_ADD, channel);
+        channel->setAddedToLoop(true);
+        channels_[fd] = channel;
+    }
+    else
+    {
+        if (channel->isNoneEvent())
+        {
+            update(EPOLL_CTL_DEL, channel);
+            channel->setAddedToLoop(false);
+            channels_.erase(fd);
+        }
+        else
+        {
+            update(EPOLL_CTL_MOD, channel);
+        }
+    }
+}
+
+void EPollPoller::removeChannel(Channel *channel)
+{
+    int fd = channel->fd();
+    update(EPOLL_CTL_DEL, channel);
+    channel->setAddedToLoop(false);
+    channels_.erase(fd);
+}
+
+void EPollPoller::update(int operation, Channel *channel)
+{
+    struct epoll_event event;
+    memset(&event, 0, sizeof(event));
+    event.events = channel->events();
+    event.data.ptr = channel;
+    int fd = channel->fd();
+
+    if (epoll_ctl(epollfd_, operation, fd, &event) < 0)
+        perror("epoll_ctl failed");
+}
+
+void EPollPoller::fillActiveChannels(int numEvents, ChannelList *activeChannels) const
+{
+    for (int i = 0; i < numEvents; ++i)
+    {
+        Channel *channel = static_cast<Channel *>(events_[i].data.ptr);
+        channel->set_revents(events_[i].events);
+        activeChannels->push_back(channel);
+    }
+}
+
+std::unique_ptr<Poller> Poller::newDefaultPoller(EventLoop *loop)
+{
+    return std::make_unique<EPollPoller>(loop);
+}
+
+/************************* 阶段五新增：Timer定时任务类 *************************/
+class Timer
+{
+public:
+    using TimerCallback = std::function<void()>;
+
+    Timer(TimerCallback cb, Timestamp when, double intervalMs)
+        : callback_(std::move(cb)), expiration_(when), intervalMs_(intervalMs),
+          repeat_(intervalMs > 0.0), sequence_(s_numCreated_++) {}
+
+    // 执行定时任务
+    void run() const { callback_(); }
+
+    // 获取到期时间
+    Timestamp expiration() const { return expiration_; }
+    // 是否是重复任务
+    bool repeat() const { return repeat_; }
+    // 获取定时器序列号
+    int64_t sequence() const { return sequence_; }
+
+    // 重置重复任务的到期时间
+    void restart(Timestamp now)
+    {
+        assert(repeat_);
+        expiration_ = now + std::chrono::milliseconds(static_cast<int64_t>(intervalMs_));
+    }
+
+private:
+    TimerCallback callback_; // 定时回调函数
+    Timestamp expiration_;   // 到期时间
+    double intervalMs_;      // 重复执行间隔（毫秒），0表示一次性任务
+    bool repeat_;            // 是否重复执行
+    int64_t sequence_;       // 定时器唯一序列号
+
+    static std::atomic<int64_t> s_numCreated_; // 全局定时器计数器
+};
+
+std::atomic<int64_t> Timer::s_numCreated_(0);
+
+/************************* 阶段五新增：TimerQueue定时器队列类 *************************/
+class TimerQueue
+{
+public:
+    explicit TimerQueue(EventLoop *loop);
+    ~TimerQueue();
+
+    // 添加定时任务（线程安全）
+    void addTimer(std::unique_ptr<Timer> timer);
+
+private:
+    // 定时器比较函数，用于set排序
+    struct TimerComparator
+    {
+        bool operator()(const std::unique_ptr<Timer> &a, const std::unique_ptr<Timer> &b) const
+        {
+            if (a->expiration() != b->expiration())
+            {
+                return a->expiration() < b->expiration();
+            }
+            return a->sequence() < b->sequence();
+        }
+    };
+
+    using TimerSet = std::set<std::unique_ptr<Timer>, TimerComparator>;
+
+    // 在Loop线程中添加定时器
+    void addTimerInLoop(std::unique_ptr<Timer> timer);
+    // 处理timerfd的读事件
+    void handleRead();
+    // 获取所有到期的定时器
+    std::vector<std::unique_ptr<Timer>> getExpired(Timestamp now);
+    // 重置重复定时器
+    void reset(const std::vector<std::unique_ptr<Timer>> &expired, Timestamp now);
+    // 更新timerfd的到期时间
+    void resetTimerfd(int timerfd, Timestamp expiration);
+
+    EventLoop *loop_;
+    int timerfd_;                             // 定时器文件描述符
+    std::unique_ptr<Channel> timerfdChannel_; // 管理timerfd的Channel
+    TimerSet timers_;                         // 小根堆（用set实现），存储所有定时器
+};
+
+TimerQueue::TimerQueue(EventLoop *loop)
+    : loop_(loop), timerfd_(timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC)),
+      timerfdChannel_(std::make_unique<Channel>(loop, timerfd_))
+{
+    if (timerfd_ < 0)
+    {
+        perror("timerfd_create failed");
+        exit(EXIT_FAILURE);
+    }
+
+    // 设置timerfd的读回调
+    timerfdChannel_->setReadCallback(std::bind(&TimerQueue::handleRead, this));
+    timerfdChannel_->enableReading();
+}
+
+TimerQueue::~TimerQueue()
+{
+    timerfdChannel_->disableAll();
+    close(timerfd_);
+}
+
+void TimerQueue::addTimer(std::unique_ptr<Timer> timer)
+{
+    if (loop_->isInLoopThread())
+    {
+        addTimerInLoop(std::move(timer));
+    }
+    else
+    {
+        loop_->runInLoop(std::bind(&TimerQueue::addTimerInLoop, this, std::move(timer)));
+    }
+}
+
+void TimerQueue::addTimerInLoop(std::unique_ptr<Timer> timer)
+{
+    loop_->assertInLoopThread();
+    bool earliestChanged = false;
+    Timestamp expiration = timer->expiration();
+
+    // 如果新定时器是最早到期的，需要更新timerfd
+    if (timers_.empty() || expiration < timers_.begin()->get()->expiration())
+    {
+        earliestChanged = true;
+    }
+
+    timers_.insert(std::move(timer));
+
+    if (earliestChanged)
+    {
+        resetTimerfd(timerfd_, expiration);
+    }
+}
+
+void TimerQueue::handleRead()
+{
+    loop_->assertInLoopThread();
+    Timestamp nowTime = now();
+
+    // 读取timerfd的超时次数（必须读，否则会持续触发事件）
+    uint64_t howmany;
+    ssize_t n = read(timerfd_, &howmany, sizeof(howmany));
+    if (n != sizeof(howmany))
+    {
+        perror("timerfd read failed");
+    }
+
+    // 获取所有到期的定时器
+    std::vector<std::unique_ptr<Timer>> expired = getExpired(nowTime);
+
+    // 执行所有到期任务
+    for (const auto &timer : expired)
+    {
+        timer->run();
+    }
+
+    // 重置重复定时器
+    reset(expired, nowTime);
+}
+
+std::vector<std::unique_ptr<Timer>> TimerQueue::getExpired(Timestamp now)
+{
+    std::vector<std::unique_ptr<Timer>> expired;
+
+    // 创建一个哨兵定时器，用于查找所有到期的定时器
+    auto sentinel = std::make_unique<Timer>([]() {}, now, 0.0);
+    auto it = timers_.lower_bound(sentinel);
+
+    // 将所有到期的定时器从set中移动到expired向量
+    while (it != timers_.end() && (*it)->expiration() <= now)
+    {
+        expired.push_back(std::move(const_cast<std::unique_ptr<Timer> &>(*it)));
+        it = timers_.erase(it);
+    }
+
+    return expired;
+}
+
+void TimerQueue::reset(const std::vector<std::unique_ptr<Timer>> &expired, Timestamp now)
+{
+    Timestamp nextExpire;
+
+    // 重新插入重复定时器
+    for (const auto &timer : expired)
+    {
+        if (timer->repeat())
+        {
+            timer->restart(now);
+            timers_.insert(std::move(const_cast<std::unique_ptr<Timer> &>(timer)));
+        }
+    }
+
+    // 更新timerfd的到期时间
+    if (!timers_.empty())
+    {
+        nextExpire = timers_.begin()->get()->expiration();
+        resetTimerfd(timerfd_, nextExpire);
+    }
+}
+
+void TimerQueue::resetTimerfd(int timerfd, Timestamp expiration)
+{
+    struct itimerspec newValue;
+    memset(&newValue, 0, sizeof(newValue));
+
+    // 计算到期时间与当前时间的差值
+    auto duration = expiration - now();
+    auto seconds = std::chrono::duration_cast<std::chrono::seconds>(duration);
+    auto nanoseconds = std::chrono::duration_cast<std::chrono::nanoseconds>(duration - seconds);
+
+    newValue.it_value.tv_sec = seconds.count();
+    newValue.it_value.tv_nsec = nanoseconds.count();
+
+    // 设置timerfd的到期时间
+    if (timerfd_settime(timerfd, 0, &newValue, nullptr) < 0)
+    {
+        perror("timerfd_settime failed");
+    }
+}
+
+/************************* EventLoop类（扩展定时接口） *************************/
+class EventLoop
+{
+public:
+    using Functor = std::function<void()>;
+    using TimerCallback = std::function<void()>;
+
+    EventLoop();
+    ~EventLoop();
+
+    void loop();
+    void quit();
+
+    void updateChannel(Channel *channel);
+    void removeChannel(Channel *channel);
+
+    bool isInLoopThread() const { return threadId_ == std::this_thread::get_id(); }
+    void assertInLoopThread()
+    {
+        if (!isInLoopThread())
+        {
+            perror("EventLoop: not in loop thread");
+            exit(EXIT_FAILURE);
+        }
+    }
+
+    void runInLoop(Functor cb);
+    void queueInLoop(Functor cb);
+
+    void wakeup();
+
+    static EventLoop *getEventLoopOfCurrentThread();
+
+    // 新增定时接口
+    // 在指定时间点执行任务
+    void runAt(Timestamp when, TimerCallback cb);
+    // 延迟delayMs毫秒后执行任务
+    void runAfter(double delayMs, TimerCallback cb);
+    // 每隔intervalMs毫秒执行一次任务
+    void runEvery(double intervalMs, TimerCallback cb);
+
+private:
+    void handleWakeup();
+    void doPendingFunctors();
+
+    using ChannelList = std::vector<Channel *>;
+
+    bool looping_;
+    bool quit_;
+    bool callingPendingFunctors_;
+    const std::thread::id threadId_;
+    std::unique_ptr<Poller> poller_;
+    int wakeupFd_;
+    std::unique_ptr<Channel> wakeupChannel_;
+    ChannelList activeChannels_;
+    std::mutex mutex_;
+    std::vector<Functor> pendingFunctors_;
+
+    // 新增定时器队列
+    std::unique_ptr<TimerQueue> timerQueue_;
+};
+
+__thread EventLoop *t_loopInThisThread = nullptr;
+
+EventLoop::EventLoop()
+    : looping_(false), quit_(false), callingPendingFunctors_(false),
+      threadId_(std::this_thread::get_id()), poller_(Poller::newDefaultPoller(this)),
+      wakeupFd_(eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC)),
+      wakeupChannel_(std::make_unique<Channel>(this, wakeupFd_)),
+      timerQueue_(std::make_unique<TimerQueue>(this))
+{
+    if (t_loopInThisThread)
+    {
+        perror("Another EventLoop exists in this thread");
+        exit(EXIT_FAILURE);
+    }
+    else
+        t_loopInThisThread = this;
+
+    wakeupChannel_->setReadCallback(std::bind(&EventLoop::handleWakeup, this));
+    wakeupChannel_->enableReading();
+}
+
+EventLoop::~EventLoop()
+{
+    wakeupChannel_->disableAll();
+    close(wakeupFd_);
+    t_loopInThisThread = nullptr;
+}
+
+EventLoop *EventLoop::getEventLoopOfCurrentThread() { return t_loopInThisThread; }
+
+void EventLoop::loop()
+{
+    assert(!looping_);
+    assertInLoopThread();
+    looping_ = true;
+    quit_ = false;
+
+    while (!quit_)
+    {
+        activeChannels_.clear();
+        poller_->poll(10, &activeChannels_);
+        for (Channel *channel : activeChannels_)
+            channel->handleEvent();
+        doPendingFunctors();
+    }
+
+    looping_ = false;
+}
+
+void EventLoop::quit()
+{
+    quit_ = true;
+    if (!isInLoopThread())
+        wakeup();
+}
+
+void EventLoop::updateChannel(Channel *channel)
+{
+    assert(channel->ownerLoop() == this);
+    assertInLoopThread();
+    poller_->updateChannel(channel);
+}
+
+void EventLoop::removeChannel(Channel *channel)
+{
+    assert(channel->ownerLoop() == this);
+    assertInLoopThread();
+    poller_->removeChannel(channel);
+}
+
+void EventLoop::wakeup()
+{
+    uint64_t one = 1;
+    ssize_t n = write(wakeupFd_, &one, sizeof(one));
+    if (n != sizeof(one))
+        perror("wakeup write failed");
+}
+
+void EventLoop::handleWakeup()
+{
+    uint64_t one = 0;
+    ssize_t n = read(wakeupFd_, &one, sizeof(one));
+    if (n != sizeof(one))
+        perror("wakeup read failed");
+}
+
+void EventLoop::runInLoop(Functor cb)
+{
+    if (isInLoopThread())
+        cb();
+    else
+        queueInLoop(std::move(cb));
+}
+
+void EventLoop::queueInLoop(Functor cb)
+{
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        pendingFunctors_.push_back(std::move(cb));
+    }
+    if (!isInLoopThread() || callingPendingFunctors_)
+        wakeup();
+}
+
+void EventLoop::doPendingFunctors()
+{
+    std::vector<Functor> functors;
+    callingPendingFunctors_ = true;
+
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        functors.swap(pendingFunctors_);
+    }
+
+    for (const Functor &functor : functors)
+        functor();
+
+    callingPendingFunctors_ = false;
+}
+
+// 定时接口实现
+void EventLoop::runAt(Timestamp when, TimerCallback cb)
+{
+    timerQueue_->addTimer(std::make_unique<Timer>(std::move(cb), when, 0.0));
+}
+
+void EventLoop::runAfter(double delayMs, TimerCallback cb)
+{
+    Timestamp when = now() + std::chrono::milliseconds(static_cast<int64_t>(delayMs));
+    runAt(when, std::move(cb));
+}
+
+void EventLoop::runEvery(double intervalMs, TimerCallback cb)
+{
+    Timestamp when = now() + std::chrono::milliseconds(static_cast<int64_t>(intervalMs));
+    timerQueue_->addTimer(std::make_unique<Timer>(std::move(cb), when, intervalMs));
+}
+
+Channel::Channel(EventLoop *loop, int fd) : loop_(loop), fd_(fd), events_(kNoneEvent), revents_(kNoneEvent), addedToLoop_(false) {}
+
+void Channel::handleEvent()
+{
+    if ((revents_ & EPOLLHUP) && !(revents_ & EPOLLIN))
+    {
+        if (closeCallback_)
+            closeCallback_();
+    }
+    if (revents_ & EPOLLERR)
+    {
+        if (errorCallback_)
+            errorCallback_();
+    }
+    if (revents_ & (EPOLLIN | EPOLLPRI))
+    {
+        if (readCallback_)
+            readCallback_();
+    }
+    if (revents_ & EPOLLOUT)
+    {
+        if (writeCallback_)
+            writeCallback_();
+    }
+}
+
+void Channel::update() { loop_->updateChannel(this); }
+
+/************************* EventLoopThread/ThreadPool类（完全复用） *************************/
+class EventLoopThread
+{
+public:
+    using ThreadInitCallback = std::function<void(EventLoop *)>;
+
+    EventLoopThread(const ThreadInitCallback &cb = ThreadInitCallback())
+        : loop_(nullptr), exiting_(false), thread_(), mutex_(), cond_(), initCallback_(cb) {}
+
+    ~EventLoopThread()
+    {
+        exiting_ = true;
+        if (loop_ != nullptr)
+        {
+            loop_->quit();
+            thread_.join();
+        }
+    }
+
+    EventLoop *startLoop()
+    {
+        assert(!thread_.joinable());
+        thread_ = std::thread(&EventLoopThread::threadFunc, this);
+
+        EventLoop *loop = nullptr;
+        {
+            std::unique_lock<std::mutex> lock(mutex_);
+            while (loop_ == nullptr)
+                cond_.wait(lock);
+            loop = loop_;
+        }
+        return loop;
+    }
+
+private:
+    void threadFunc()
+    {
+        EventLoop loop;
+        if (initCallback_)
+            initCallback_(&loop);
+
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            loop_ = &loop;
+            cond_.notify_one();
+        }
+
+        loop.loop();
+
+        std::lock_guard<std::mutex> lock(mutex_);
+        loop_ = nullptr;
+    }
+
+    EventLoop *loop_;
+    bool exiting_;
+    std::thread thread_;
+    std::mutex mutex_;
+    std::condition_variable cond_;
+    ThreadInitCallback initCallback_;
+};
+
+class EventLoopThreadPool
+{
+public:
+    EventLoopThreadPool(EventLoop *baseLoop)
+        : baseLoop_(baseLoop), started_(false), numThreads_(0), next_(0) {}
+
+    ~EventLoopThreadPool() = default;
+
+    void setThreadNum(int numThreads) { numThreads_ = numThreads; }
+
+    void start()
+    {
+        assert(!started_);
+        baseLoop_->assertInLoopThread();
+
+        started_ = true;
+        for (int i = 0; i < numThreads_; ++i)
+        {
+            auto thread = std::make_unique<EventLoopThread>();
+            loops_.push_back(thread->startLoop());
+            threads_.push_back(std::move(thread));
+        }
+    }
+
+    EventLoop *getNextLoop()
+    {
+        baseLoop_->assertInLoopThread();
+        assert(started_);
+
+        EventLoop *loop = baseLoop_;
+        if (!loops_.empty())
+        {
+            loop = loops_[next_];
+            ++next_;
+            if (static_cast<size_t>(next_) >= loops_.size())
+                next_ = 0;
+        }
+        return loop;
+    }
+
+    std::vector<EventLoop *> getAllLoops()
+    {
+        baseLoop_->assertInLoopThread();
+        assert(started_);
+        if (loops_.empty())
+            return {baseLoop_};
+        return loops_;
+    }
+
+private:
+    EventLoop *baseLoop_;
+    bool started_;
+    int numThreads_;
+    int next_;
+    std::vector<std::unique_ptr<EventLoopThread>> threads_;
+    std::vector<EventLoop *> loops_;
+};
+
+/************************* Buffer类（完全复用） *************************/
+class Buffer
+{
+public:
+    static const size_t kCheapPrepend = 8;
+    static const size_t kInitialSize = 1024;
+
+    Buffer() : buffer_(kCheapPrepend + kInitialSize), readerIndex_(kCheapPrepend), writerIndex_(kCheapPrepend) {}
+
+    size_t readableBytes() const { return writerIndex_ - readerIndex_; }
+    size_t writableBytes() const { return buffer_.size() - writerIndex_; }
+    size_t prependableBytes() const { return readerIndex_; }
+
+    const char *peek() const { return begin() + readerIndex_; }
+
+    ssize_t readFd(int fd, int *savedErrno)
+    {
+        char extrabuf[65536];
+        struct iovec vec[2];
+        const size_t writable = writableBytes();
+
+        vec[0].iov_base = begin() + writerIndex_;
+        vec[0].iov_len = writable;
+        vec[1].iov_base = extrabuf;
+        vec[1].iov_len = sizeof(extrabuf);
+
+        const int iovcnt = (writable < sizeof(extrabuf)) ? 2 : 1;
+        const ssize_t n = readv(fd, vec, iovcnt);
+
+        if (n < 0)
+        {
+            *savedErrno = errno;
+        }
+        else if (static_cast<size_t>(n) <= writable)
+        {
+            writerIndex_ += n;
+        }
+        else
+        {
+            writerIndex_ = buffer_.size();
+            append(extrabuf, n - writable);
+        }
+        return n;
+    }
+
+    void append(const char *data, size_t len)
+    {
+        ensureWritableBytes(len);
+        std::copy(data, data + len, begin() + writerIndex_);
+        writerIndex_ += len;
+    }
+
+    void append(const std::string &str) { append(str.data(), str.size()); }
+
+    void ensureWritableBytes(size_t len)
+    {
+        if (writableBytes() < len)
+        {
+            makeSpace(len);
+        }
+        assert(writableBytes() >= len);
+    }
+
+    void retrieve(size_t len)
+    {
+        assert(len <= readableBytes());
+        if (len < readableBytes())
+        {
+            readerIndex_ += len;
+        }
+        else
+        {
+            retrieveAll();
+        }
+    }
+
+    void retrieveAll()
+    {
+        readerIndex_ = kCheapPrepend;
+        writerIndex_ = kCheapPrepend;
+    }
+
+    std::string retrieveAllAsString()
+    {
+        return retrieveAsString(readableBytes());
+    }
+
+    std::string retrieveAsString(size_t len)
+    {
+        assert(len <= readableBytes());
+        std::string result(peek(), len);
+        retrieve(len);
+        return result;
+    }
+
+private:
+    char *begin() { return &*buffer_.begin(); }
+    const char *begin() const { return &*buffer_.begin(); }
+
+    void makeSpace(size_t len)
+    {
+        if (writableBytes() + prependableBytes() < len + kCheapPrepend)
+        {
+            buffer_.resize(writerIndex_ + len);
+        }
+        else
+        {
+            assert(kCheapPrepend < readerIndex_);
+            size_t readable = readableBytes();
+            std::copy(begin() + readerIndex_, begin() + writerIndex_, begin() + kCheapPrepend);
+            readerIndex_ = kCheapPrepend;
+            writerIndex_ = readerIndex_ + readable;
+            assert(readable == readableBytes());
+        }
+    }
+
+    std::vector<char> buffer_;
+    size_t readerIndex_;
+    size_t writerIndex_;
+};
+
+/************************* TcpConnection类（扩展心跳检测） *************************/
+enum ConnectionState
+{
+    kConnecting,
+    kConnected,
+    kDisconnecting,
+    kDisconnected
+};
+
+using ConnectionCallback = std::function<void(const std::shared_ptr<TcpConnection> &)>;
+using MessageCallback = std::function<void(const std::shared_ptr<TcpConnection> &, Buffer *)>;
+using WriteCompleteCallback = std::function<void(const std::shared_ptr<TcpConnection> &)>;
+using CloseCallback = std::function<void(const std::shared_ptr<TcpConnection> &)>;
+
+class TcpConnection : public std::enable_shared_from_this<TcpConnection>
+{
+public:
+    // 心跳超时时间（毫秒），默认30秒
+    static const int kHeartbeatTimeoutMs = 30000;
+    // 基础心跳发送间隔（毫秒），为超时时间的1/3
+    static const int kHeartbeatIntervalMs = kHeartbeatTimeoutMs / 3;
+    // 最小心跳间隔（毫秒）
+    static const int kMinHeartbeatIntervalMs = 5000;
+    // 最大心跳间隔（毫秒）
+    static const int kMaxHeartbeatIntervalMs = 60000;
+    // 随机偏移范围（毫秒）
+    static const int kRandomOffsetMs = 5000;
+
+    // 心跳包协议
+    static const std::string kPingPacket;
+    static const std::string kPongPacket;
+
+    // 全局随机数生成器（线程安全）
+    static std::mt19937 &getRandomGenerator();
+
+    TcpConnection(EventLoop *loop, int fd, const std::string &name)
+        : loop_(loop), fd_(fd), name_(name), state_(kConnecting),
+          channel_(std::make_unique<Channel>(loop, fd)),
+          heartbeatSent_(false),
+          currentHeartbeatIntervalMs_(kHeartbeatIntervalMs),
+          rttMs_(0),
+          consecutiveFailures_(0)
+    {
+        channel_->setReadCallback(std::bind(&TcpConnection::handleRead, this));
+        channel_->setWriteCallback(std::bind(&TcpConnection::handleWrite, this));
+        channel_->setCloseCallback(std::bind(&TcpConnection::handleClose, this));
+        channel_->setErrorCallback(std::bind(&TcpConnection::handleError, this));
+
+        setNonBlockAndCloseOnExec(fd_);
+    }
+
+    ~TcpConnection()
+    {
+        close(fd_);
+    }
+
+    void connectEstablished()
+    {
+        loop_->assertInLoopThread();
+        assert(state_ == kConnecting);
+        setState(kConnected);
+        channel_->enableReading();
+
+        // 启动心跳定时器
+        startHeartbeat();
+
+        if (connectionCallback_)
+            connectionCallback_(shared_from_this());
+    }
+
+    void connectDestroyed()
+    {
+        loop_->assertInLoopThread();
+        if (state_ == kConnected)
+        {
+            setState(kDisconnected);
+            channel_->disableAll();
+            if (connectionCallback_)
+                connectionCallback_(shared_from_this());
+        }
+    }
+
+    void send(const std::string &message)
+    {
+        send(message.data(), message.size());
+    }
+
+    void send(const char *data, size_t len)
+    {
+        if (state_ != kConnected)
+            return;
+
+        if (loop_->isInLoopThread())
+        {
+            sendInLoop(data, len);
+        }
+        else
+        {
+            loop_->runInLoop(std::bind(&TcpConnection::sendInLoop, shared_from_this(), std::string(data, len)));
+        }
+    }
+
+    void shutdown()
+    {
+        if (state_ != kConnected)
+            return;
+        setState(kDisconnecting);
+
+        loop_->runInLoop(std::bind(&TcpConnection::shutdownInLoop, shared_from_this()));
+    }
+
+    void setConnectionCallback(ConnectionCallback cb) { connectionCallback_ = std::move(cb); }
+    void setMessageCallback(MessageCallback cb) { messageCallback_ = std::move(cb); }
+    void setWriteCompleteCallback(WriteCompleteCallback cb) { writeCompleteCallback_ = std::move(cb); }
+    void setCloseCallback(CloseCallback cb) { closeCallback_ = std::move(cb); }
+
+    EventLoop *getLoop() const { return loop_; }
+    const std::string &name() const { return name_; }
+    bool connected() const { return state_ == kConnected; }
+
+private:
+    // 启动混合模式心跳检测（被动+主动）
+    void startHeartbeat()
+    {
+        loop_->assertInLoopThread();
+
+        // 为每个连接添加随机偏移，避免心跳风暴
+        std::uniform_int_distribution<int> dist(0, kRandomOffsetMs);
+        int randomOffset = dist(getRandomGenerator());
+
+        // 使用带随机偏移的间隔启动第一个检测周期
+        scheduleHeartbeatCheck(randomOffset);
+    }
+
+    // 调度下一次心跳检测（混合模式）
+    void scheduleHeartbeatCheck(int delayMs)
+    {
+        loop_->runAfter(delayMs, [this]()
+                        {
+            if (state_ == kConnected) {
+                // 混合模式：先检查是否有活跃数据
+                int64_t timeSinceLastData = timeDiffMs(now(), lastMessageTime_);
+                
+                if (heartbeatSent_) {
+                    // 等待心跳响应超时
+                    consecutiveFailures_++;
+                    std::cout << "[心跳超时] 连接 " << name_ << " 未收到心跳响应 (连续失败: " << consecutiveFailures_ << ")" << std::endl;
+                    
+                    if (consecutiveFailures_ >= 3) {
+                        std::cout << "[心跳失败] 连接 " << name_ << " 连续失败3次，强制关闭" << std::endl;
+                        this->shutdown();
+                    } else {
+                        adjustHeartbeatInterval(true);
+                        scheduleHeartbeatCheck(currentHeartbeatIntervalMs_);
+                    }
+                } else if (timeSinceLastData < currentHeartbeatIntervalMs_) {
+                    // 被动检测：最近有业务数据，跳过主动心跳
+                    std::cout << "[心跳跳过] 连接 " << name_ << " 最近" << timeSinceLastData << "ms有数据，跳过心跳" << std::endl;
+                    consecutiveFailures_ = 0;
+                    scheduleHeartbeatCheck(currentHeartbeatIntervalMs_);
+                } else {
+                    // 主动检测：连接空闲，发送心跳包
+                    sendPing();
+                    consecutiveFailures_ = 0;
+                    // 等待响应的时间是心跳间隔的1.5倍
+                    scheduleHeartbeatCheck(currentHeartbeatIntervalMs_ * 1.5);
+                }
+            } });
+    }
+
+    // 自适应调整心跳间隔
+    void adjustHeartbeatInterval(bool isFailure)
+    {
+        if (isFailure)
+        {
+            // 失败时增加心跳间隔，减少网络压力
+            currentHeartbeatIntervalMs_ = std::min(currentHeartbeatIntervalMs_ * 2, kMaxHeartbeatIntervalMs);
+            std::cout << "[心跳调整] 连接 " << name_ << " 心跳间隔调整为 " << currentHeartbeatIntervalMs_ << "ms (失败)" << std::endl;
+        }
+        else
+        {
+            // 成功时根据RTT动态调整
+            if (rttMs_ > 1000)
+            {
+                // 高延迟网络，增加间隔
+                currentHeartbeatIntervalMs_ = std::min(currentHeartbeatIntervalMs_ + 2000, kMaxHeartbeatIntervalMs);
+            }
+            else if (rttMs_ < 200 && currentHeartbeatIntervalMs_ > kMinHeartbeatIntervalMs)
+            {
+                // 低延迟网络，可适当降低间隔
+                currentHeartbeatIntervalMs_ = std::max(currentHeartbeatIntervalMs_ - 1000, kMinHeartbeatIntervalMs);
+            }
+            std::cout << "[心跳调整] 连接 " << name_ << " 心跳间隔调整为 " << currentHeartbeatIntervalMs_ << "ms (RTT: " << rttMs_ << "ms)" << std::endl;
+        }
+    }
+
+    // 发送PING心跳包
+    void sendPing()
+    {
+        heartbeatSent_ = true;
+        lastHeartbeatSendTime_ = now();
+        std::cout << "[发送心跳] 连接 " << name_ << " 发送PING (间隔: " << currentHeartbeatIntervalMs_ << "ms)" << std::endl;
+        send(kPingPacket);
+    }
+
+    // 处理收到的心跳响应（计算RTT）
+    void handleHeartbeatResponse()
+    {
+        heartbeatSent_ = false;
+        lastMessageTime_ = now();
+
+        // 计算RTT（往返延迟）
+        int64_t currentRtt = timeDiffMs(now(), lastHeartbeatSendTime_);
+        // 平滑RTT计算（加权平均）
+        rttMs_ = (rttMs_ * 0.7) + (currentRtt * 0.3);
+
+        std::cout << "[收到心跳响应] 连接 " << name_ << " 收到PONG (RTT: " << currentRtt << "ms, 平滑RTT: " << static_cast<int>(rttMs_) << "ms)" << std::endl;
+
+        // 根据RTT自适应调整心跳间隔
+        adjustHeartbeatInterval(false);
+    }
+
+    void sendInLoop(const std::string &message)
+    {
+        sendInLoop(message.data(), message.size());
+    }
+
+    void sendInLoop(const char *data, size_t len)
+    {
+        loop_->assertInLoopThread();
+        if (state_ == kDisconnected)
+            return;
+
+        ssize_t nwrote = 0;
+        size_t remaining = len;
+        bool faultError = false;
+
+        if (!channel_->isWriting() && outputBuffer_.readableBytes() == 0)
+        {
+            nwrote = write(fd_, data, len);
+            if (nwrote >= 0)
+            {
+                remaining = len - nwrote;
+                if (remaining == 0 && writeCompleteCallback_)
+                {
+                    writeCompleteCallback_(shared_from_this());
+                }
+            }
+            else
+            {
+                nwrote = 0;
+                if (errno != EAGAIN && errno != EWOULDBLOCK)
+                {
+                    perror("快速write 失败，已开启写事件发送");
+                    faultError = true;
+                }
+            }
+        }
+
+        if (!faultError && remaining > 0)
+        {
+            outputBuffer_.append(data + nwrote, remaining);
+            if (!channel_->isWriting())
+            {
+                channel_->enableWriting();
+            }
+        }
+    }
+
+    void shutdownInLoop()
+    {
+        loop_->assertInLoopThread();
+        if (!channel_->isWriting())
+        {
+            ::shutdown(fd_, SHUT_WR);
+        }
+    }
+
+    void handleRead()
+    {
+        loop_->assertInLoopThread();
+        int savedErrno = 0;
+        ssize_t n = inputBuffer_.readFd(fd_, &savedErrno);
+
+        if (n > 0)
+        {
+            // 更新最后收到消息的时间
+            lastMessageTime_ = now();
+
+            // 检查是否是心跳包
+            if (inputBuffer_.readableBytes() >= kPingPacket.size() &&
+                std::string(inputBuffer_.peek(), kPingPacket.size()) == kPingPacket)
+            {
+                // 收到PING，回复PONG
+                inputBuffer_.retrieve(kPingPacket.size());
+                std::cout << "[收到心跳] 连接 " << name_ << " 收到PING，回复PONG" << std::endl;
+                send(kPongPacket);
+            }
+            else if (inputBuffer_.readableBytes() >= kPongPacket.size() &&
+                     std::string(inputBuffer_.peek(), kPongPacket.size()) == kPongPacket)
+            {
+                // 收到PONG，处理心跳响应
+                inputBuffer_.retrieve(kPongPacket.size());
+                handleHeartbeatResponse();
+            }
+            else
+            {
+                // 普通业务消息，交给业务处理
+                messageCallback_(shared_from_this(), &inputBuffer_);
+            }
+        }
+        else if (n == 0)
+        {
+            handleClose();
+        }
+        else
+        {
+            errno = savedErrno;
+            perror("read failed");
+            handleError();
+        }
+    }
+
+    void handleWrite()
+    {
+        loop_->assertInLoopThread();
+        if (channel_->isWriting())
+        {
+            ssize_t n = write(fd_, outputBuffer_.peek(), outputBuffer_.readableBytes());
+            if (n > 0)
+            {
+                outputBuffer_.retrieve(n);
+                if (outputBuffer_.readableBytes() == 0)
+                {
+                    channel_->disableWriting();
+                    if (writeCompleteCallback_)
+                    {
+                        writeCompleteCallback_(shared_from_this());
+                    }
+                    if (state_ == kDisconnecting)
+                    {
+                        shutdownInLoop();
+                    }
+                }
+            }
+            else
+            {
+                perror("write failed");
+            }
+        }
+    }
+
+    void handleClose()
+    {
+        loop_->assertInLoopThread();
+        assert(state_ == kConnected || state_ == kDisconnecting);
+        setState(kDisconnected);
+        channel_->disableAll();
+
+        closeCallback_(shared_from_this());
+    }
+
+    void handleError()
+    {
+        loop_->assertInLoopThread();
+        perror("TcpConnection error");
+        handleClose();
+    }
+
+    void setState(ConnectionState s) { state_ = s; }
+
+    EventLoop *loop_;
+    int fd_;
+    std::string name_;
+    ConnectionState state_;
+    std::unique_ptr<Channel> channel_;
+
+    Buffer inputBuffer_;
+    Buffer outputBuffer_;
+
+    ConnectionCallback connectionCallback_;
+    MessageCallback messageCallback_;
+    WriteCompleteCallback writeCompleteCallback_;
+    CloseCallback closeCallback_;
+
+    // 心跳检测相关
+    Timestamp lastMessageTime_ = now();       // 最后收到消息的时间
+    Timestamp lastHeartbeatSendTime_ = now(); // 最后发送心跳的时间
+    int64_t heartbeatTimerId_;                // 心跳定时器ID
+    bool heartbeatSent_;                      // 是否已发送心跳等待响应
+
+    // 防风暴机制相关
+    int currentHeartbeatIntervalMs_; // 当前心跳间隔（毫秒）
+    double rttMs_;                   // 平滑往返延迟（毫秒）
+    int consecutiveFailures_;        // 连续失败次数
+};
+
+// 心跳包协议定义
+const std::string TcpConnection::kPingPacket = "PING";
+const std::string TcpConnection::kPongPacket = "PONG";
+
+// 全局随机数生成器实现（线程安全）
+std::mt19937 &TcpConnection::getRandomGenerator()
+{
+    static std::random_device rd;
+    static std::mt19937 gen(rd());
+    return gen;
+}
+
+/************************* EchoServer类（完全复用） *************************/
+class EchoServer
+{
+public:
+    EchoServer(EventLoop *mainLoop, int port, int threadNum = 0)
+        : mainLoop_(mainLoop), port_(port), listenFd_(socket(AF_INET, SOCK_STREAM, 0)),
+          threadPool_(std::make_unique<EventLoopThreadPool>(mainLoop_)), nextConnId_(1)
+    {
+
+        if (listenFd_ < 0)
+        {
+            perror("socket create failed");
+            exit(EXIT_FAILURE);
+        }
+        setNonBlockAndCloseOnExec(listenFd_);
+        
+        threadPool_->setThreadNum(threadNum);
+
+        int opt = 1;
+        setsockopt(listenFd_, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+
+        struct sockaddr_in addr;
+        memset(&addr, 0, sizeof(addr));
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_ANY);
+        addr.sin_port = htons(port_);
+
+        if (bind(listenFd_, (struct sockaddr *)&addr, sizeof(addr)) < 0)
+        {
+            perror("bind failed");
+            exit(EXIT_FAILURE);
+        }
+
+        acceptChannel_ = std::make_unique<Channel>(mainLoop_, listenFd_);
+        acceptChannel_->setReadCallback(std::bind(&EchoServer::handleAccept, this));
+    }
+
+    ~EchoServer() { close(listenFd_); }
+
+    void start()
+    {
+        threadPool_->start();
+        if (listen(listenFd_, 1024) < 0)
+        {
+            perror("listen failed");
+            exit(EXIT_FAILURE);
+        }
+        acceptChannel_->enableReading();
+
+        std::cout << "=== 混合模式心跳检测的主从Reactor多线程Echo服务启动 ===" << std::endl;
+        std::cout << "监听端口: " << port_ << std::endl;
+        std::cout << "主Reactor线程ID: " << std::this_thread::get_id() << std::endl;
+        std::cout << "Sub Reactor数量: " << threadPool_->getAllLoops().size() << std::endl;
+        std::cout << "心跳超时时间: " << TcpConnection::kHeartbeatTimeoutMs << "ms" << std::endl;
+        std::cout << "基础心跳间隔: " << TcpConnection::kHeartbeatIntervalMs << "ms" << std::endl;
+        std::cout << "心跳间隔范围: " << TcpConnection::kMinHeartbeatIntervalMs << "ms ~ " << TcpConnection::kMaxHeartbeatIntervalMs << "ms" << std::endl;
+        std::cout << "随机偏移范围: " << TcpConnection::kRandomOffsetMs << "ms" << std::endl;
+        std::cout << "心跳协议: PING/PONG" << std::endl;
+        std::cout << "检测模式: 混合模式（被动检测+主动检测）" << std::endl;
+        std::cout << "防风暴机制: 随机偏移 + 自适应RTT调整 + 连续失败退避 + 空闲检测" << std::endl;
+        std::cout << "==============================================================" << std::endl
+                  << std::endl;
+    }
+
+private:
+    void handleAccept()
+    {
+        struct sockaddr_in clientAddr;
+        socklen_t clientAddrLen = sizeof(clientAddr);
+        int connFd = accept4(listenFd_, (struct sockaddr *)&clientAddr, &clientAddrLen, SOCK_NONBLOCK | SOCK_CLOEXEC);
+
+        if (connFd >= 0)
+        {
+            EventLoop *subLoop = threadPool_->getNextLoop();
+            std::string connName = "connection-" + std::to_string(nextConnId_++);
+
+            std::cout << "[主Reactor] 新连接: " << inet_ntoa(clientAddr.sin_addr)
+                      << ":" << ntohs(clientAddr.sin_port) << ", name=" << connName << std::endl;
+            std::cout << "[主Reactor] 分配 " << connName << " 到Sub Reactor: " << subLoop << std::endl;
+
+            std::shared_ptr<TcpConnection> conn = std::make_shared<TcpConnection>(subLoop, connFd, connName);
+            connections_[connName] = conn;
+
+            conn->setConnectionCallback(std::bind(&EchoServer::onConnection, this, std::placeholders::_1));
+            conn->setMessageCallback(std::bind(&EchoServer::onMessage, this, std::placeholders::_1, std::placeholders::_2));
+            conn->setCloseCallback(std::bind(&EchoServer::onClose, this, std::placeholders::_1));
+
+            subLoop->runInLoop(std::bind(&TcpConnection::connectEstablished, conn));
+        }
+        else
+        {
+            if (errno != EAGAIN && errno != EWOULDBLOCK)
+            {
+                perror("accept failed");
+            }
+        }
+    }
+
+    void onConnection(const std::shared_ptr<TcpConnection> &conn)
+    {
+        if (conn->connected())
+        {
+            std::cout << "[Sub Reactor] 连接 " << conn->name()
+                      << " 已建立，线程ID: " << std::this_thread::get_id() << std::endl;
+        }
+        else
+        {
+            std::cout << "[Sub Reactor] 连接 " << conn->name()
+                      << " 已关闭，线程ID: " << std::this_thread::get_id() << std::endl;
+        }
+    }
+
+    void onMessage(const std::shared_ptr<TcpConnection> &conn, Buffer *buf)
+    {
+        std::string message = buf->retrieveAllAsString();
+        std::cout << "[Sub Reactor] 线程" << std::this_thread::get_id()
+                  << " 收到 " << conn->name() << " 数据: " << message << std::endl;
+        conn->send(message);
+    }
+
+    void onClose(const std::shared_ptr<TcpConnection> &conn)
+    {
+        mainLoop_->runInLoop(std::bind(&EchoServer::removeConnection, this, conn));
+    }
+
+    void removeConnection(const std::shared_ptr<TcpConnection> &conn)
+    {
+        mainLoop_->assertInLoopThread();
+        connections_.erase(conn->name());
+        EventLoop *subLoop = conn->getLoop();
+        subLoop->runInLoop(std::bind(&TcpConnection::connectDestroyed, conn));
+    }
+
+    EventLoop *mainLoop_;
+    std::unique_ptr<EventLoopThreadPool> threadPool_;
+    int port_;
+    int listenFd_;
+    std::unique_ptr<Channel> acceptChannel_;
+    std::map<std::string, std::shared_ptr<TcpConnection>> connections_;
+    int nextConnId_;
+};
+
+/************************* 主函数 *************************/
+int main()
+{
+    EventLoop mainLoop;
+
+    // 测试定时任务：每隔1秒打印一次服务器运行时间
+    mainLoop.runEvery(1000, []()
+                      {
+        auto now = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
+        std::cout << "[定时任务] 服务器运行中，当前时间: " << ctime(&now); });
+
+    // 创建服务：监听8888端口，3个Sub Reactor线程
+    EchoServer server(&mainLoop, 8888, 3);
+    server.start();
+    mainLoop.loop();
+
+    return 0;
+}

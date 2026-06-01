@@ -2,8 +2,10 @@
 #include <memory>
 #include <functional>
 #include <string>
+#include <random>
 
 #include "Buffer.h"
+#include "TimeUtils.h"
 
 class EventLoop;
 class Channel;
@@ -16,6 +18,31 @@ class Channel;
 class TcpConnection : public std::enable_shared_from_this<TcpConnection>
 {
 public:
+    /// 心跳超时时间（毫秒），超过此时间未收到响应则判定连接异常
+    static const int kHeartbeatTimeoutMs;
+
+    /// 默认心跳间隔（毫秒），为超时时间的1/3
+    static const int kHeartbeatIntervalMs;
+
+    /// 最小心跳间隔（毫秒），防止心跳过于频繁
+    static const int kMinHeartbeatIntervalMs;
+
+    /// 最大心跳间隔（毫秒），防止心跳间隔过长
+    static const int kMaxHeartbeatIntervalMs;
+
+    /// 心跳间隔随机偏移量（毫秒），避免多个连接同时发送心跳
+    static const int kRandomOffsetMs;
+
+    /// Ping包标识字符串
+    static const std::string kPingPacket;
+
+    /// Pong包标识字符串
+    static const std::string kPongPacket;
+
+    /// 获取线程局部的随机数生成器
+    /// @return 引用到mt19937随机数生成器
+    static std::mt19937 &getRandomGenerator();
+
     /// 连接建立回调类型
     /// @param shared_from_this() 指向当前连接的智能指针
     using ConnectionCallback = std::function<void(const std::shared_ptr<TcpConnection> &)>;
@@ -105,8 +132,22 @@ private:
     WriteCompleteCallback writeCompleteCallback_; ///< 写完成回调
     CloseCallback closeCallback_;                 ///< 连接关闭回调
 
+    TimeUtils::Timestamp lastMessageTime_;       ///< 最后一次收发消息的时间戳
+    TimeUtils::Timestamp lastHeartbeatSendTime_; ///< 最后一次发送心跳的时间戳
+    int64_t heartbeatTimerId_;                   ///< 心跳定时器ID
+    bool heartbeatSent_;                         ///< 是否已发送心跳等待响应
+
+    int currentHeartbeatIntervalMs_; ///< 当前心跳间隔（毫秒），动态调整
+    double rttMs_;                   ///< 往返时间（毫秒），用于动态调整心跳间隔
+    int consecutiveFailures_;        ///< 连续心跳失败次数
+
     /// 在EventLoop线程中发送数据（内部使用）
+    /// @param message 要发送的字符串
     void sendInLoop(const std::string &);
+
+    /// 在EventLoop线程中发送数据（内部使用）
+    /// @param data 数据指针
+    /// @param len 数据长度
     void sendInLoop(const char *, size_t);
 
     /// 在EventLoop线程中执行关闭操作（内部使用）
@@ -125,5 +166,23 @@ private:
     void handleError();
 
     /// 设置连接状态
+    /// @param s 新的连接状态
     void setState(ConnectionState);
+
+    /// 启动心跳机制
+    void startHeartbeat();
+
+    /// 调度下一次心跳检查
+    /// @param delayMs 延迟毫秒数
+    void scheduleHeartbeatCheck(int);
+
+    /// 根据RTT调整心跳间隔
+    /// @param success 上次心跳是否成功
+    void adjustHeartbeatInterval(bool);
+
+    /// 发送Ping心跳包
+    void sendPing();
+
+    /// 处理心跳响应（Pong）
+    void handleHeartbeatResponse();
 };

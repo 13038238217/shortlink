@@ -8,6 +8,40 @@
 #include "Channel.h"
 #include "SocketUtils.h"
 #include "EventLoop.h"
+/// 心跳超时时间（毫秒），超过此时间未收到响应则判定连接异常
+const int TcpConnection::kHeartbeatTimeoutMs = 3000;
+
+/// 默认心跳间隔（毫秒），为超时时间的1/3
+const int TcpConnection::kHeartbeatIntervalMs = kHeartbeatTimeoutMs / 3;
+
+/// 最小心跳间隔（毫秒），防止心跳过于频繁
+const int TcpConnection::kMinHeartbeatIntervalMs = 5000;
+
+/// 最大心跳间隔（毫秒），防止心跳间隔过长
+const int TcpConnection::kMaxHeartbeatIntervalMs = 60000;
+
+/// 心跳间隔随机偏移量（毫秒），避免多个连接同时发送心跳
+const int TcpConnection::kRandomOffsetMs = 5000;
+
+/// Ping包标识常量定义
+const std::string TcpConnection::kPingPacket = "PING";
+
+/// Pong包标识常量定义
+const std::string TcpConnection::kPongPacket = "PONG";
+
+/// 获取线程局部的随机数生成器
+///
+/// 使用静态局部变量确保线程安全的单例模式，
+/// 每个线程拥有独立的随机数生成器实例。
+///
+/// @return 引用到mt19937随机数生成器
+std::mt19937 &TcpConnection::getRandomGenerator()
+{
+    static std::random_device rd;
+    static std::mt19937 gen(rd());
+    return gen;
+}
+
 /// 构造函数
 ///
 /// 初始化 TCP 连接对象，设置事件回调并配置 socket 为非阻塞模式。
@@ -17,14 +51,27 @@
 /// @param name 连接名称（用于日志和调试）
 TcpConnection::TcpConnection(EventLoop *loop, int fd, const std::string &name)
     : loop_(loop), fd_(fd), name_(name), state_(kConnecting),
-      channel_(std::make_unique<Channel>(loop, fd))
+      channel_(std::make_unique<Channel>(loop, fd)),
+      heartbeatSent_(false),
+      currentHeartbeatIntervalMs_(kHeartbeatIntervalMs),
+      rttMs_(0),
+      consecutiveFailures_(0)
 {
-    // 设置 Channel 的事件回调函数
+    // 设置 Channel 的读事件回调
     channel_->setReadCallback([this]()
                               { handleRead(); });
-    channel_->setWriteCallback(std::bind(&TcpConnection::handleWrite, this));
-    channel_->setCloseCallback(std::bind(&TcpConnection::handleClose, this));
-    channel_->setErrorCallback(std::bind(&TcpConnection::handleError, this));
+
+    // 设置 Channel 的写事件回调
+    channel_->setWriteCallback([this]()
+                               { handleWrite(); });
+
+    // 设置 Channel 的连接关闭回调
+    channel_->setCloseCallback([this]()
+                               { handleClose(); });
+
+    // 设置 Channel 的错误事件回调
+    channel_->setErrorCallback([this]()
+                               { handleError(); });
 
     // 将 socket 设置为非阻塞模式，并设置 FD_CLOEXEC 标志
     SocketUtils::setNonBlockAndCloseOnExec(fd_);
@@ -52,6 +99,9 @@ void TcpConnection::connectionEstablished()
     assert(state_ == kConnecting);
     setState(kConnected);
     channel_->enableReading(); // 开启读事件
+
+    // 启动心跳检测
+    startHeartbeat();
 
     // 触发连接建立回调
     if (connectionCallback_)
@@ -190,7 +240,7 @@ void TcpConnection::sendInLoop(const std::string &message)
 /// 线程安全的发送函数（非阻塞写核心实现）
 ///
 /// 在 EventLoop 线程中将数据发送到 socket。采用"直接写入 + 缓冲区缓冲"的策略：
-/// 1. 如果当前没有正在写且输出缓冲区为空，尝试直接写入 socket
+/// 1. 如果当前没有正在写且输出缓冲区为空，尝试直接写入 socket（快速路径）
 /// 2. 如果一次性写完所有数据，触发 writeCompleteCallback_
 /// 3. 如果 socket 不可写（EAGAIN/EWOULDBLOCK）或数据未写完，将剩余数据放入缓冲区
 /// 4. 启用写事件监听，等待下次 socket 可写时继续发送（由 handleWrite 处理）
@@ -283,7 +333,28 @@ void TcpConnection::handleRead()
 
     if (inputBuffer_.readableBytes() > 0)
     {
-        messageCallback_(shared_from_this(), &inputBuffer_);
+        lastMessageTime_ = TimeUtils::now();
+
+        // 检查是否是心跳包 PING
+        if (inputBuffer_.readableBytes() >= kPingPacket.size() &&
+            std::string(inputBuffer_.peek(), kPingPacket.size()) == kPingPacket)
+        {
+            inputBuffer_.retrieve(kPingPacket.size());
+            std::cout << "[收到心跳] 连接 " << name_ << "收到PING,回复PONG" << std::endl;
+            send(kPongPacket);
+        }
+        // 检查是否是心跳响应 PONG
+        else if (inputBuffer_.readableBytes() >= kPongPacket.size() &&
+                 std::string(inputBuffer_.peek(), kPongPacket.size()) == kPongPacket)
+        {
+            inputBuffer_.retrieve(kPongPacket.size());
+            handleHeartbeatResponse();
+        }
+        // 普通业务数据，触发消息回调
+        else
+        {
+            messageCallback_(shared_from_this(), &inputBuffer_);
+        }
     }
 
     if (n == 0)
@@ -302,7 +373,7 @@ void TcpConnection::handleRead()
 ///
 /// 当 socket 变为可写时被 Channel 调用，负责将输出缓冲区中的数据发送出去。
 /// 这是非阻塞 IO 的关键部分：
-/// 1. 尝试将 outputBuffer_ 中的数据写入 socket
+/// 1. 尝试将 outputBuffer_ 中的数据写入 socket（ET模式下循环写）
 /// 2. 如果全部写完，关闭写事件监听并触发 writeCompleteCallback_
 /// 3. 如果连接正在断开中且数据已写完，执行半关闭
 ///
@@ -383,6 +454,9 @@ void TcpConnection::handleClose()
     closeCallback_(shared_from_this());
 }
 
+/// 处理错误事件
+///
+/// 当 socket 发生错误时被 Channel 调用，记录错误日志并关闭连接。
 void TcpConnection::handleError()
 {
     loop_->assertInLoopThread();
@@ -390,7 +464,146 @@ void TcpConnection::handleError()
     handleClose();
 }
 
+/// 设置连接状态
+/// @param s 新的连接状态
 void TcpConnection::setState(ConnectionState s)
 {
     state_ = s;
+}
+
+/// 启动心跳机制
+///
+/// 在随机延迟后开始第一次心跳检查，避免多个连接同时发送心跳。
+void TcpConnection::startHeartbeat()
+{
+    loop_->assertInLoopThread();
+
+    std::uniform_int_distribution<int> dist(0, kRandomOffsetMs);
+    int randomOffset = dist(getRandomGenerator());
+
+    scheduleHeartbeatCheck(randomOffset);
+}
+
+/// 调度下一次心跳检查
+///
+/// 根据连接状态和数据发送情况决定是否发送心跳：
+/// 1. 如果已发送心跳但未收到响应，记录连续失败次数
+/// 2. 连续失败3次则强制关闭连接
+/// 3. 如果最近有数据交互，跳过心跳
+/// 4. 否则发送心跳并等待响应
+///
+/// @param delayMs 延迟毫秒数
+void TcpConnection::scheduleHeartbeatCheck(int delayMs)
+{
+    loop_->runAfter(delayMs, [this]()
+                    {
+                        if (state_ == kConnected)
+                        {
+                            int64_t timeSinceLastData = TimeUtils::TimeDiffMs(TimeUtils::now(), lastMessageTime_);
+
+                            if (heartbeatSent_)
+                            {
+                                // 已发送心跳但未收到响应
+                                consecutiveFailures_++;
+                                std::cout << "[心跳超时] 连接 " << name_ << "未收到心跳响应(连续失败："
+                                          << consecutiveFailures_ << ")" << std::endl;
+
+                                if (consecutiveFailures_ >= 3)
+                                {
+                                    // 连续失败3次，强制关闭连接
+                                    std::cout << "[心跳失败] 连接 " << name_ << "连续失败3次，强制关闭"
+                                              << std::endl;
+                                    this->shutdown();
+                                }
+                                else
+                                {
+                                    // 调整心跳间隔并重试
+                                    adjustHeartbeatInterval(true);
+                                    scheduleHeartbeatCheck(currentHeartbeatIntervalMs_);
+                                }
+                            }
+                            else if (timeSinceLastData < currentHeartbeatIntervalMs_)
+                            {
+                                // 最近有数据交互，跳过本次心跳
+                                std::cout << "[心跳跳过] 连接 " << name_ << "最近" << timeSinceLastData
+                                          << "ms有数据，跳过心跳" << std::endl;
+                                consecutiveFailures_ = 0;
+                                scheduleHeartbeatCheck(currentHeartbeatIntervalMs_);
+                            }
+                            else
+                            {
+                                // 发送心跳包
+                                sendPing();
+                                consecutiveFailures_ = 0;
+                                // 等待响应的时间是心跳间隔的1.5倍
+                                scheduleHeartbeatCheck(currentHeartbeatIntervalMs_ * 1.5);
+                            }
+                        } });
+}
+
+/// 根据网络状况动态调整心跳间隔
+///
+/// 心跳失败时增大间隔，成功时根据RTT自适应调整：
+/// - 失败时：间隔翻倍（不超过最大值）
+/// - 成功时：如果RTT>1000ms，增大间隔；如果RTT<200ms，减小间隔
+///
+/// @param isFailure 上次心跳是否失败
+void TcpConnection::adjustHeartbeatInterval(bool isFailure)
+{
+    if (isFailure)
+    {
+        // 失败时间隔翻倍，不超过最大值
+        currentHeartbeatIntervalMs_ = std::min(currentHeartbeatIntervalMs_ * 2, kMaxHeartbeatIntervalMs);
+        std::cout << "[心跳调整] 连接 " << name_ << " 心跳间隔调整为 "
+                  << currentHeartbeatIntervalMs_ << "ms (失败)" << std::endl;
+    }
+    else
+    {
+        // 根据RTT动态调整
+        if (rttMs_ > 1000)
+        {
+            // RTT较大，增大心跳间隔
+            currentHeartbeatIntervalMs_ = std::min(currentHeartbeatIntervalMs_ + 2000, kMaxHeartbeatIntervalMs);
+        }
+        else if (rttMs_ < 200 && currentHeartbeatIntervalMs_ > kMinHeartbeatIntervalMs)
+        {
+            // RTT较小且当前间隔大于最小值，减小间隔
+            currentHeartbeatIntervalMs_ = std::max(currentHeartbeatIntervalMs_ - 1000, kMinHeartbeatIntervalMs);
+        }
+        std::cout << "[心跳调整] 连接 " << name_ << " 心跳间隔调整为 "
+                  << currentHeartbeatIntervalMs_ << "ms (RTT: " << rttMs_ << "ms)" << std::endl;
+    }
+}
+
+/// 发送Ping心跳包
+///
+/// 设置心跳发送标志，记录发送时间，然后发送PING包。
+void TcpConnection::sendPing()
+{
+    heartbeatSent_ = true;
+    lastHeartbeatSendTime_ = TimeUtils::now();
+    std::cout << "[发送心跳] 连接 " << name_ << " 发送PING (间隔: " << currentHeartbeatIntervalMs_ << "ms)" << std::endl;
+    send(kPingPacket);
+}
+
+/// 处理心跳响应（Pong）
+///
+/// 收到PONG响应时更新状态，计算RTT并进行指数移动平均滤波，
+/// 然后根据RTT调整心跳间隔。
+void TcpConnection::handleHeartbeatResponse()
+{
+    heartbeatSent_ = false;
+    lastMessageTime_ = TimeUtils::now();
+
+    // 计算当前RTT
+    int64_t currentRtt = TimeUtils::TimeDiffMs(TimeUtils::now(), lastHeartbeatSendTime_);
+
+    // 指数移动平均滤波：rtt = 0.7 * 旧rtt + 0.3 * 当前rtt
+    rttMs_ = (rttMs_ * 0.7) + (currentRtt * 0.3);
+
+    std::cout << "[收到心跳响应] 连接 " << name_ << " 收到PONG (RTT: " << currentRtt
+              << "ms, 平滑RTT: " << static_cast<int>(rttMs_) << "ms)" << std::endl;
+
+    // 根据RTT调整心跳间隔
+    adjustHeartbeatInterval(false);
 }

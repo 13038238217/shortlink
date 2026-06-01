@@ -1,4 +1,3 @@
-
 /**
  * @file EventLoop.cc
  * @brief EventLoop类实现：Reactor模式事件循环核心
@@ -17,6 +16,7 @@
 #include "Channel.h"
 #include "EventLoop.h"
 #include "Poller.h"
+#include "TimerQueue.h"
 
 /**
  * @brief 线程局部变量：存储当前线程的EventLoop
@@ -38,7 +38,8 @@ thread_local EventLoop *EventLoop::t_loopInThisThread = nullptr;
 EventLoop::EventLoop() : looping_(false), quit_(false), callingPendingFunctors_(false),
                          threadId_(std::this_thread::get_id()), poller_(Poller::newDefaultPoller(this)),
                          wakeupFd_(eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC)),
-                         wakeupChannel_(std::make_unique<Channel>(this, wakeupFd_))
+                         wakeupChannel_(std::make_unique<Channel>(this, wakeupFd_)),
+                         timerQueue_(std::make_unique<TimerQueue>(this))
 {
     // One Loop Per Thread校验
     if (t_loopInThisThread)
@@ -254,4 +255,47 @@ void EventLoop::doPendingFunctors()
     }
 
     callingPendingFunctors_ = false;
+}
+
+/**
+ * @brief 在指定时间点执行定时器回调
+ *
+ * 创建一个一次性定时器，在指定时间点触发回调
+ *
+ * @param when 执行时间戳
+ * @param cb 定时器回调函数
+ */
+void EventLoop::runAt(TimeUtils::Timestamp when, TimerCallback cb)
+{
+    timerQueue_->addTimer(std::make_shared<Timer>(std::move(cb), when, 0.0));
+}
+
+/**
+ * @brief 在指定延迟后执行定时器回调（单次）
+ *
+ * 创建一个一次性定时器，延迟指定毫秒数后触发
+ *
+ * @param delayMs 延迟时间（毫秒）
+ * @param cb 定时器回调函数
+ */
+void EventLoop::runAfter(double delayMs, TimerCallback cb)
+{
+    TimeUtils::Timestamp when = TimeUtils::now() +
+                                std::chrono::milliseconds(static_cast<int64_t>(delayMs));
+    runAt(when, std::move(cb));
+}
+
+/**
+ * @brief 以固定间隔重复执行定时器回调
+ *
+ * 创建一个周期性定时器，每隔指定毫秒数触发一次回调
+ *
+ * @param intervalMs 时间间隔（毫秒）
+ * @param cb 定时器回调函数
+ */
+void EventLoop::runEvery(double intervalMs, TimerCallback cb)
+{
+    TimeUtils::Timestamp when = TimeUtils::now() +
+                                std::chrono::milliseconds(static_cast<int64_t>(intervalMs));
+    timerQueue_->addTimer(std::make_shared<Timer>(std::move(cb), when, intervalMs));
 }

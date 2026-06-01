@@ -11,4 +11,12 @@ add_executable(
     Buffer.cc
     TcpConnection.cc
     SocketUtils.cc
+    Timer.cc
+    TimeUtils.h
+    TimerQueue.cc
+)
+
+add_executable(
+    client
+    Client.cc
 )

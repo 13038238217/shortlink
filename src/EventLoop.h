@@ -5,8 +5,10 @@
 #include <mutex>
 #include <vector>
 #include <memory>
+#include "TimeUtils.h"
 
 // 前置声明，解决循环依赖
+class TimerQueue;
 class Channel;
 class Poller;
 
@@ -26,6 +28,7 @@ class EventLoop
 public:
     /// 异步回调函数类型，用于跨线程任务调度
     using Functor = std::function<void()>;
+    using TimerCallback = std::function<void()>;
 
     /**
      * @brief 构造函数
@@ -134,6 +137,30 @@ public:
      */
     static EventLoop *getEventLoopOfCurrentThread();
 
+    /**
+     * @brief 在指定时间点执行定时器回调
+     *
+     * @param timestamp 执行时间戳
+     * @param cb 定时器回调函数
+     */
+    void runAt(TimeUtils::Timestamp, TimerCallback);
+
+    /**
+     * @brief 在指定延迟后执行定时器回调（单次）
+     *
+     * @param delay 延迟时间（秒）
+     * @param cb 定时器回调函数
+     */
+    void runAfter(double, TimerCallback);
+
+    /**
+     * @brief 以固定间隔重复执行定时器回调
+     *
+     * @param interval 时间间隔（秒）
+     * @param cb 定时器回调函数
+     */
+    void runEvery(double, TimerCallback);
+
 private:
     /**
      * @brief 处理wakeup事件
@@ -149,6 +176,7 @@ private:
      */
     void doPendingFunctors();
 
+    /// 线程局部变量，存储当前线程的EventLoop实例（实现One Loop Per Thread）
     static thread_local EventLoop *t_loopInThisThread;
 
     /// Channel列表类型定义
@@ -164,4 +192,5 @@ private:
     ChannelList activeChannels_;             ///< 本次循环就绪的Channel列表
     std::mutex mutex_;                       ///< 保护pendingFunctors_的线程安全
     std::vector<Functor> pendingFunctors_;   ///< 待执行的异步回调队列
+    std::unique_ptr<TimerQueue> timerQueue_; ///< 定时器队列，管理定时任务
 };

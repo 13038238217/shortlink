@@ -89,11 +89,18 @@ void EchoServer::start()
     acceptChannel_->enableReading();
 
     // 输出服务器启动信息
-    std::cout << "=== 工业级主从Reactor多线程Echo服务启动 ===" << std::endl;
+    std::cout << "=== 混合模式心跳检测的主从Reactor多线程Echo服务启动 ===" << std::endl;
     std::cout << "监听端口: " << port_ << std::endl;
     std::cout << "主Reactor线程ID: " << std::this_thread::get_id() << std::endl;
     std::cout << "Sub Reactor数量: " << threadPool_->getAllLoops().size() << std::endl;
-    std::cout << "============================================" << std::endl
+    std::cout << "心跳超时时间: " << TcpConnection::kHeartbeatTimeoutMs << "ms" << std::endl;
+    std::cout << "基础心跳间隔: " << TcpConnection::kHeartbeatIntervalMs << "ms" << std::endl;
+    std::cout << "心跳间隔范围: " << TcpConnection::kMinHeartbeatIntervalMs << "ms ~ " << TcpConnection::kMaxHeartbeatIntervalMs << "ms" << std::endl;
+    std::cout << "随机偏移范围: " << TcpConnection::kRandomOffsetMs << "ms" << std::endl;
+    std::cout << "心跳协议: PING/PONG" << std::endl;
+    std::cout << "检测模式: 混合模式（被动检测+主动检测）" << std::endl;
+    std::cout << "防风暴机制: 随机偏移 + 自适应RTT调整 + 连续失败退避 + 空闲检测" << std::endl;
+    std::cout << "==============================================================" << std::endl
               << std::endl;
 }
 
@@ -201,6 +208,7 @@ void EchoServer::onMessage(const std::shared_ptr<TcpConnection> &conn, Buffer *b
     // 打印收到的数据信息
     std::cout << "[Sub Reactor]：线程" << std::this_thread::get_id()
               << "收到" << conn->name() << "数据" << message << std::endl;
+    conn->send(message);
 }
 
 /**
