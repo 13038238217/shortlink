@@ -50,7 +50,7 @@ public:
      * 序列号用于区分相同到期时间的定时器，保证排序的稳定性。
      * @return 定时器的全局唯一序列号
      */
-    int64_t getSequence() const;
+    uint64_t getSequence() const;
 
     /**
      * @brief 重启重复定时器
@@ -66,7 +66,7 @@ private:
     TimeUtils::Timestamp expiration_; ///< 到期时间戳（绝对时间）
     double intervalMs_;               ///< 重复执行间隔（毫秒），0 表示一次性任务
     bool repeat_;                     ///< 是否为重复任务
-    int64_t sequence_;                ///< 全局唯一序列号，用于相同时间的定时器排序
+    uint64_t sequence_;               ///< 全局唯一序列号，用于相同时间的定时器排序
 
-    static std::atomic<int64_t> s_numCreated_; ///< 静态计数器，生成唯一序列号
+    static std::atomic<u_int64_t> s_numCreated_; ///< 静态计数器，生成唯一序列号
 };

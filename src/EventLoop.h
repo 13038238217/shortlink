@@ -143,7 +143,7 @@ public:
      * @param timestamp 执行时间戳
      * @param cb 定时器回调函数
      */
-    void runAt(TimeUtils::Timestamp, TimerCallback);
+    uint64_t runAt(TimeUtils::Timestamp, TimerCallback);
 
     /**
      * @brief 在指定延迟后执行定时器回调（单次）
@@ -151,7 +151,7 @@ public:
      * @param delay 延迟时间（秒）
      * @param cb 定时器回调函数
      */
-    void runAfter(double, TimerCallback);
+    uint64_t runAfter(double, TimerCallback);
 
     /**
      * @brief 以固定间隔重复执行定时器回调
@@ -159,7 +159,9 @@ public:
      * @param interval 时间间隔（秒）
      * @param cb 定时器回调函数
      */
-    void runEvery(double, TimerCallback);
+    uint64_t runEvery(double, TimerCallback);
+
+    bool cancelTimerById(uint64_t);
 
 private:
     /**

@@ -2,6 +2,7 @@
 #include <memory>
 #include <set>
 #include <vector>
+#include <unordered_map>
 #include "Timer.h"
 #include "TimeUtils.h"
 
@@ -22,7 +23,9 @@ public:
 
     /// 添加定时器到队列（线程安全）
     /// @param timer 待添加的定时器智能指针
-    void addTimer(std::shared_ptr<Timer> timer);
+    uint64_t addTimer(std::shared_ptr<Timer> timer);
+
+    bool removeTimerById(uint64_t);
 
 private:
     /// 在事件循环线程中添加定时器（非线程安全，需在 loop 线程调用）
@@ -62,9 +65,11 @@ private:
 
     /// 定时器集合类型，使用自定义比较器保持有序
     using TimerSet = std::set<std::shared_ptr<Timer>, TimerComparator>;
+    using IdTimerMap = std::unordered_map<uint64_t, std::shared_ptr<Timer>>;
 
     EventLoop *loop_;                         ///< 所属的事件循环
     int timerfd_;                             ///< timerfd 文件描述符
     std::unique_ptr<Channel> timerfdChannel_; ///< timerfd 对应的 Channel
     TimerSet timers_;                         ///< 定时器集合，按过期时间有序排列
+    IdTimerMap idMap_;
 };

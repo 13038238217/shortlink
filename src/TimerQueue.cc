@@ -43,7 +43,7 @@ TimerQueue::~TimerQueue()
 /// 添加定时器到队列（线程安全）
 /// 支持跨线程调用，通过 isInLoopThread 判断当前线程是否为事件循环线程
 /// @param timer 待添加的定时器智能指针，所有权转移给 TimerQueue
-void TimerQueue::addTimer(std::shared_ptr<Timer> timer)
+uint64_t TimerQueue::addTimer(std::shared_ptr<Timer> timer)
 {
     // 如果当前线程是事件循环线程，直接添加
     if (loop_->isInLoopThread())
@@ -57,6 +57,22 @@ void TimerQueue::addTimer(std::shared_ptr<Timer> timer)
         loop_->runInLoop([this, timer]()
                          { addTimerInLoop(timer); });
     }
+
+    return timer->getSequence();
+}
+
+// 根据定时器序列号删除指定定时器
+bool TimerQueue::removeTimerById(uint64_t id)
+{
+    auto map_it = idMap_.find(id);
+    if (map_it == idMap_.end())
+    {
+        return false;
+    }
+
+    timers_.erase(map_it->second);
+    idMap_.erase(map_it);
+    return true;
 }
 
 /// 在事件循环线程中添加定时器（非线程安全）
@@ -73,6 +89,7 @@ void TimerQueue::addTimerInLoop(std::shared_ptr<Timer> timer)
 
     // 将定时器插入有序集合（按到期时间排序）
     timers_.insert(timer);
+    idMap_[timer->getSequence()] = timer;
     // 判断新定时器是否比当前最早到期的定时器更早
     // 队列为空或新定时器到期时间更早时，需要更新 timerfd
     if (isFirstTimer || expiration < timers_.begin()->get()->getExpiration())
@@ -128,6 +145,7 @@ std::vector<std::shared_ptr<Timer>> TimerQueue::getExpired(TimeUtils::Timestamp 
         if ((*iter)->getExpiration() <= now)
         {
             expired.push_back(*iter);
+            idMap_.erase((*iter)->getSequence());
             iter = timers_.erase(iter);
             continue;
         }

@@ -265,9 +265,10 @@ void EventLoop::doPendingFunctors()
  * @param when 执行时间戳
  * @param cb 定时器回调函数
  */
-void EventLoop::runAt(TimeUtils::Timestamp when, TimerCallback cb)
+uint64_t EventLoop::runAt(TimeUtils::Timestamp when, TimerCallback cb)
 {
-    timerQueue_->addTimer(std::make_shared<Timer>(std::move(cb), when, 0.0));
+    assertInLoopThread();
+    return (timerQueue_->addTimer(std::make_shared<Timer>(std::move(cb), when, 0.0)));
 }
 
 /**
@@ -278,11 +279,12 @@ void EventLoop::runAt(TimeUtils::Timestamp when, TimerCallback cb)
  * @param delayMs 延迟时间（毫秒）
  * @param cb 定时器回调函数
  */
-void EventLoop::runAfter(double delayMs, TimerCallback cb)
+uint64_t EventLoop::runAfter(double delayMs, TimerCallback cb)
 {
+    assertInLoopThread();
     TimeUtils::Timestamp when = TimeUtils::now() +
                                 std::chrono::milliseconds(static_cast<int64_t>(delayMs));
-    runAt(when, std::move(cb));
+    return (runAt(when, std::move(cb)));
 }
 
 /**
@@ -293,9 +295,16 @@ void EventLoop::runAfter(double delayMs, TimerCallback cb)
  * @param intervalMs 时间间隔（毫秒）
  * @param cb 定时器回调函数
  */
-void EventLoop::runEvery(double intervalMs, TimerCallback cb)
+uint64_t EventLoop::runEvery(double intervalMs, TimerCallback cb)
 {
+    assertInLoopThread();
     TimeUtils::Timestamp when = TimeUtils::now() +
                                 std::chrono::milliseconds(static_cast<int64_t>(intervalMs));
-    timerQueue_->addTimer(std::make_shared<Timer>(std::move(cb), when, intervalMs));
+    return (timerQueue_->addTimer(std::make_shared<Timer>(std::move(cb), when, intervalMs)));
+}
+
+bool EventLoop::cancelTimerById(uint64_t id)
+{
+    assertInLoopThread();
+    return (timerQueue_->removeTimerById(id));
 }

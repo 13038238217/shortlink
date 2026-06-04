@@ -9,7 +9,7 @@
 #include "SocketUtils.h"
 #include "EventLoop.h"
 /// 心跳超时时间（毫秒），超过此时间未收到响应则判定连接异常
-const int TcpConnection::kHeartbeatTimeoutMs = 3000;
+const int TcpConnection::kHeartbeatTimeoutMs = 30000;
 
 /// 默认心跳间隔（毫秒），为超时时间的1/3
 const int TcpConnection::kHeartbeatIntervalMs = kHeartbeatTimeoutMs / 3;
@@ -49,10 +49,15 @@ std::mt19937 &TcpConnection::getRandomGenerator()
 /// @param loop 所属的 EventLoop
 /// @param fd socket 文件描述符
 /// @param name 连接名称（用于日志和调试）
-TcpConnection::TcpConnection(EventLoop *loop, int fd, const std::string &name)
+TcpConnection::TcpConnection(EventLoop *loop, int fd, const std::string &name,
+                             const InetAddress &localAddr, const InetAddress &peerAddr)
     : loop_(loop), fd_(fd), name_(name), state_(kConnecting),
       channel_(std::make_unique<Channel>(loop, fd)),
+      localAddr_(localAddr),
+      peerAddr_(peerAddr),
+      lastMessageTime_(TimeUtils::now()),
       heartbeatSent_(false),
+      heartbeatTimerId(-1),
       currentHeartbeatIntervalMs_(kHeartbeatIntervalMs),
       rttMs_(0),
       consecutiveFailures_(0)
@@ -115,7 +120,7 @@ void TcpConnection::connectionEstablished()
 /// 2. 如果状态为 kConnected，改为 kDisconnected
 /// 3. 禁用所有事件监听
 /// 4. 触发连接回调（可用于清理资源）
-void TcpConnection::connnectDestroyed()
+void TcpConnection::connectDestroyed()
 {
     loop_->assertInLoopThread();
     if (state_ != kDisconnected)
@@ -177,7 +182,26 @@ void TcpConnection::shutdown()
     loop_->runInLoop([self]()
                      { self->shutdownInLoop(); });
 }
-
+/// 强制关闭连接（立即断开，非优雅关闭）
+///
+/// 不等待输出缓冲区数据发送，立即断开连接：
+/// 1. 将状态设置为 kDisconnected
+/// 2. 禁用所有事件监听
+/// 3. 触发关闭回调
+///
+/// @note 与 shutdown() 不同，此函数会立即断开连接，可能导致数据丢失
+void TcpConnection::forceClose()
+{
+    auto self = shared_from_this();
+    loop_->runInLoop([self]()
+                     {
+                         if (self->state_ == kConnected || self->state_ == kDisconnecting)
+                         {
+                             self->setState(kDisconnected);
+                             self->channel_->disableAll();
+                             self->closeCallback_(self);
+                         } });
+}
 /// 设置连接建立回调
 /// @param cb 回调函数
 void TcpConnection::setConnectionCallback(ConnectionCallback cb)
@@ -220,6 +244,14 @@ const std::string &TcpConnection::name()
     return name_;
 }
 
+const InetAddress &TcpConnection::localAddress() const
+{
+    return localAddr_;
+}
+const InetAddress &TcpConnection::peerAddress() const
+{
+    return peerAddr_;
+}
 /// 检查连接是否已建立
 /// @return 如果连接状态为 kConnected 返回 true，否则返回 false
 bool TcpConnection::connected() const
@@ -450,6 +482,8 @@ void TcpConnection::handleClose()
     setState(kDisconnected); // 标记连接已断开
     channel_->disableAll();  // 禁用所有事件监听
 
+    cancelHeartbeat(); // 取消心跳定时器
+
     // 触发关闭回调，通知上层（如 EchoServer）移除连接
     closeCallback_(shared_from_this());
 }
@@ -481,62 +515,71 @@ void TcpConnection::startHeartbeat()
     std::uniform_int_distribution<int> dist(0, kRandomOffsetMs);
     int randomOffset = dist(getRandomGenerator());
 
+    std::cout << "[第一次心跳设置]，心跳间隔时间为：" << randomOffset << std::endl;
+
     scheduleHeartbeatCheck(randomOffset);
 }
 
-/// 调度下一次心跳检查
+void TcpConnection::cancelHeartbeat()
+{
+    loop_->assertInLoopThread();
+
+    loop_->cancelTimerById(heartbeatTimerId);
+}
+
+/// 调度心跳检查定时器
 ///
-/// 根据连接状态和数据发送情况决定是否发送心跳：
-/// 1. 如果已发送心跳但未收到响应，记录连续失败次数
-/// 2. 连续失败3次则强制关闭连接
-/// 3. 如果最近有数据交互，跳过心跳
-/// 4. 否则发送心跳并等待响应
+/// 该函数负责在指定延迟后执行心跳检查逻辑，实现TCP连接的健康检测。
+/// 心跳检查逻辑分为三种情况：
+/// 1. 已发送心跳但未收到响应：累计失败次数，达到3次则强制关闭连接
+/// 2. 最近有数据传输：跳过本次心跳，重置失败计数
+/// 3. 需要发送心跳：发送PING包，设置更长的超时等待时间(1.5倍间隔)
 ///
-/// @param delayMs 延迟毫秒数
+/// @param delayMs 延迟毫秒数，之后执行心跳检查
 void TcpConnection::scheduleHeartbeatCheck(int delayMs)
 {
-    loop_->runAfter(delayMs, [this]()
-                    {
-                        if (state_ == kConnected)
+    auto self = shared_from_this();
+    heartbeatTimerId = loop_->runAfter(delayMs, [self]()
+                                       {
+                        if (self->state_ == kConnected)
                         {
-                            int64_t timeSinceLastData = TimeUtils::TimeDiffMs(TimeUtils::now(), lastMessageTime_);
+                            // 计算距离上次数据接收的时间间隔
+                            int64_t timeSinceLastData = TimeUtils::TimeDiffMs(TimeUtils::now(), self->lastMessageTime_);
 
-                            if (heartbeatSent_)
+                            // 情况1：已发送心跳包但未收到响应（超时）
+                            if (self->heartbeatSent_)
                             {
-                                // 已发送心跳但未收到响应
-                                consecutiveFailures_++;
-                                std::cout << "[心跳超时] 连接 " << name_ << "未收到心跳响应(连续失败："
-                                          << consecutiveFailures_ << ")" << std::endl;
+                                self->consecutiveFailures_++;
+                                std::cout << "[心跳超时] 连接 " << self->name_ << "未收到心跳响应(连续失败："
+                                          << self->consecutiveFailures_ << ")" << std::endl;
 
-                                if (consecutiveFailures_ >= 3)
+                                if (self->consecutiveFailures_ >= 3)
                                 {
-                                    // 连续失败3次，强制关闭连接
-                                    std::cout << "[心跳失败] 连接 " << name_ << "连续失败3次，强制关闭"
+                                    std::cout << "[心跳失败] 连接 " << self->name_ << "连续失败3次，强制关闭"
                                               << std::endl;
-                                    this->shutdown();
+                                    self->forceClose();
                                 }
                                 else
                                 {
-                                    // 调整心跳间隔并重试
-                                    adjustHeartbeatInterval(true);
-                                    scheduleHeartbeatCheck(currentHeartbeatIntervalMs_);
+                                    self->adjustHeartbeatInterval(true);
+                                    self->scheduleHeartbeatCheck(self->currentHeartbeatIntervalMs_);
                                 }
                             }
-                            else if (timeSinceLastData < currentHeartbeatIntervalMs_)
+                            // 情况2：最近有数据传输，无需发送心跳
+                            else if (timeSinceLastData < self->currentHeartbeatIntervalMs_)
                             {
-                                // 最近有数据交互，跳过本次心跳
-                                std::cout << "[心跳跳过] 连接 " << name_ << "最近" << timeSinceLastData
+                                std::cout << "[心跳跳过] 连接 " << self->name_ << "最近" << timeSinceLastData
                                           << "ms有数据，跳过心跳" << std::endl;
-                                consecutiveFailures_ = 0;
-                                scheduleHeartbeatCheck(currentHeartbeatIntervalMs_);
+                                self->consecutiveFailures_ = 0;
+                                self->scheduleHeartbeatCheck(self->currentHeartbeatIntervalMs_);
                             }
+                            // 情况3：需要发送心跳包
                             else
                             {
-                                // 发送心跳包
-                                sendPing();
-                                consecutiveFailures_ = 0;
-                                // 等待响应的时间是心跳间隔的1.5倍
-                                scheduleHeartbeatCheck(currentHeartbeatIntervalMs_ * 1.5);
+                                self->sendPing();
+                                self->consecutiveFailures_ = 0;
+                                // 等待响应的时间设为心跳间隔的1.5倍
+                                self->scheduleHeartbeatCheck(self->currentHeartbeatIntervalMs_ * 1.5);
                             }
                         } });
 }
