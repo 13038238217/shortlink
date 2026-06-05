@@ -1,5 +1,6 @@
 #include <cassert>
-#include <iostream>
+#include <spdlog/fmt/fmt.h>
+#include "Logger.h"
 #include "TcpServer.h"
 #include "EventLoop.h"
 #include "Acceptor.h"
@@ -176,8 +177,7 @@ void TcpServer::newConnection(int connFd, const InetAddress &peerAddr)
     // 在 Sub Reactor 线程中完成连接建立
     subLoop->runInLoop([conn]()
                        { conn->connectionEstablished(); });
-    std::cout << "[" << name_ << "] 连接建立：" << connName << "（" << peerAddr.IpPort() << "）"
-              << "已分配到SubReactor:" << subLoop << std::endl;
+    LOG_INFO("[{}] 连接建立：{}（{}）已分配到SubReactor:{}", name_, connName, peerAddr.IpPort(), fmt::ptr(subLoop));
 }
 
 /// 移除连接（线程安全）
@@ -191,7 +191,7 @@ void TcpServer::removeConnection(const std::shared_ptr<TcpConnection> &conn)
                          { 
                             connections_.erase(conn->name());
                             removeConnectionInLoop(conn);
-                            std::cout << "["<<name_<<"] 连接关闭：" << conn->name() << std::endl; });
+                            LOG_INFO("[{}] 连接关闭：{}", name_.c_str(), conn->name().c_str()); });
 }
 
 /// 在主 EventLoop 线程中移除连接

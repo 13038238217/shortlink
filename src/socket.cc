@@ -1,6 +1,6 @@
 #include <unistd.h>
-#include <iostream>
 #include <cstring>
+#include "Logger.h"
 #include "socket.h"
 #include "InetAddress.h"
 
@@ -64,7 +64,7 @@ void Socket::bindAddress(const InetAddress &addr)
     // 调用系统 bind 函数，将地址绑定到 socket
     if (::bind(fd_, (const struct sockaddr *)addr.getSockAddr(), sizeof(sockaddr_in)) < 0)
     {
-        std::cerr << "bind失败:" << std::strerror(errno) << std::endl;
+        LOG_ERROR("bind失败: {}", std::strerror(errno));
         exit(EXIT_FAILURE);
     }
 }
@@ -78,7 +78,7 @@ void Socket::listen()
 {
     if (::listen(fd_, SOMAXCONN) < 0)
     {
-        std::cerr << "listen失败:" << std::strerror(errno) << std::endl;
+        LOG_ERROR("listen失败: {}", std::strerror(errno));
         exit(EXIT_FAILURE);
     }
 }
@@ -102,7 +102,7 @@ int Socket::accept(InetAddress &peerAddr)
         // 非阻塞模式下的正常返回（没有连接可接受）
         if (errno != EAGAIN && errno != EWOULDBLOCK)
         {
-            std::cerr << "accept失败:" << std::strerror(errno) << std::endl;
+            LOG_ERROR("accept失败: {}", std::strerror(errno));
             exit(EXIT_FAILURE);
         }
         else
@@ -159,7 +159,7 @@ Socket Socket::createNonBlocking()
     int fd = ::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     if (fd < 0)
     {
-        std::cerr << "socket创建失败:" << std::strerror(errno) << std::endl;
+        LOG_ERROR("socket创建失败: {}", std::strerror(errno));
         exit(EXIT_FAILURE);
     }
     return Socket(fd);

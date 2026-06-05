@@ -1,7 +1,7 @@
 #include <unistd.h>
-#include <iostream>
 #include <cstring>
 #include <sys/timerfd.h>
+#include "Logger.h"
 #include "TimerQueue.h"
 #include "EventLoop.h"
 #include "Channel.h"
@@ -19,7 +19,7 @@ TimerQueue::TimerQueue(EventLoop *loop)
 {
     if (timerfd_ < 0)
     {
-        std::cerr << "timerfd_create 失败：" << std::strerror(errno) << std::endl;
+        LOG_ERROR("timerfd_create 失败：{}", std::strerror(errno));
         exit(EXIT_FAILURE);
     }
 
@@ -115,7 +115,7 @@ void TimerQueue::handleRead()
     ssize_t n = read(timerfd_, &howmany, sizeof(howmany));
     if (n != sizeof(howmany))
     {
-        std::cerr << "timefd读取失败:" << std::strerror(errno) << std::endl;
+        LOG_ERROR("timefd读取失败: {}", std::strerror(errno));
     }
 
     // 获取所有已过期的定时器
@@ -216,6 +216,6 @@ void TimerQueue::resetTimerfd(int timerfd, TimeUtils::Timestamp expiration)
     // old_value=nullptr: 不需要获取旧的定时器设置
     if (timerfd_settime(timerfd, 0, &newValue, nullptr) < 0)
     {
-        std::cerr << "timerfd_settime创建失败" << std::strerror(errno) << std::endl;
+        LOG_ERROR("timerfd_settime创建失败: {}", std::strerror(errno));
     }
 }

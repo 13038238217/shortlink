@@ -1,0 +1,64 @@
+#include "Logger.h"
+
+// 包含需要的Sink头文件
+#include <spdlog/sinks/stdout_color_sinks.h>
+#include <spdlog/sinks/rotating_file_sink.h>
+#include <spdlog/async.h>
+
+// 初始化静态成员变量
+std::shared_ptr<spdlog::logger> Logger::logger_;
+
+void Logger::init(const std::string& log_file, Level level, bool async) {
+    // 步骤1：创建控制台Sink
+    auto console_sink = std::make_shared<spdlog::sinks::stdout_color_sink_mt>();
+    console_sink->set_level(static_cast<spdlog::level::level_enum>(level));
+
+    // 步骤2：创建按大小滚动的文件Sink
+    auto file_sink = std::make_shared<spdlog::sinks::rotating_file_sink_mt>(
+        log_file,               // 日志文件路径
+        10 * 1024 * 1024,       // 单个文件10MB
+        10,                     // 保留10个文件
+        false,                  // 打开时不滚动
+        {}                      // 空的事件处理器
+    );
+    file_sink->set_level(static_cast<spdlog::level::level_enum>(level));
+
+    // 步骤3：组合Sink列表
+    std::vector<spdlog::sink_ptr> sinks = {console_sink, file_sink};
+
+    // 步骤4：创建Logger（同步或异步）
+    if (async) {
+        // 初始化异步线程池
+        spdlog::init_thread_pool(8192, 1);
+
+        // 创建异步Logger
+        logger_ = std::make_shared<spdlog::async_logger>(
+            "server",               // Logger名称
+            sinks.begin(),          // Sink列表开始
+            sinks.end(),            // Sink列表结束
+            spdlog::thread_pool(),  // 使用全局线程池
+            spdlog::async_overflow_policy::block // 队列满时阻塞，不丢日志
+        );
+    } else {
+        // 创建同步Logger
+        logger_ = std::make_shared<spdlog::logger>(
+            "server",
+            sinks.begin(),
+            sinks.end()
+        );
+    }
+
+    // 步骤5：设置全局配置
+    // 设置Logger级别
+    logger_->set_level(static_cast<spdlog::level::level_enum>(level));
+
+    // 设置日志格式
+    // [时间戳] [带颜色的级别] [线程ID] [文件名:行号] 消息
+    logger_->set_pattern("[%Y-%m-%d %H:%M:%S.%e] [%^%l%$] [%t] [%s:%#] %v");
+
+    // 设置刷新策略：当有critical级别的日志时，立即刷新所有缓冲区
+    logger_->flush_on(spdlog::level::critical);
+
+    // 注册为全局Logger
+    spdlog::set_default_logger(logger_);
+}

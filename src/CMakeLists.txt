@@ -1,3 +1,5 @@
+include_directories(${PROJECT_SOURCE_DIR}/src/include)
+
 add_executable(
     main 
     main.cc 
@@ -12,15 +14,17 @@ add_executable(
     TcpConnection.cc
     SocketUtils.cc
     Timer.cc
-    TimeUtils.h
     TimerQueue.cc
     socket.cc
     Acceptor.cc
     TcpServer.cc
     InetAddress.cc
+    Logger.cc
 )
 
 add_executable(
     client
     Client.cc
 )
+
+target_link_libraries(main PRIVATE spdlog::spdlog)

@@ -8,8 +8,8 @@
  * 3. Callback阶段：执行异步回调任务
  */
 
-#include <iostream>
 #include <cstring>
+#include "Logger.h"
 #include <sys/eventfd.h>
 #include <unistd.h>
 #include <cassert>
@@ -44,7 +44,7 @@ EventLoop::EventLoop() : looping_(false), quit_(false), callingPendingFunctors_(
     // One Loop Per Thread校验
     if (t_loopInThisThread)
     {
-        std::cerr << "Another EventLoop exists in this thread" << strerror(errno) << std::endl;
+        LOG_ERROR("Another EventLoop exists in this thread: {}", strerror(errno));
         exit(EXIT_FAILURE);
     }
     else
@@ -155,7 +155,7 @@ void EventLoop::assertInLoopThread()
 {
     if (!isInLoopThread())
     {
-        std::cerr << "Eventloop: not in loop thread" << strerror(errno) << std::endl;
+        LOG_ERROR("Eventloop: not in loop thread: {}", strerror(errno));
         exit(EXIT_FAILURE);
     }
 }

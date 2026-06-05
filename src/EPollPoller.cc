@@ -6,8 +6,8 @@
  * 基于Linux epoll机制实现IO多路复用，提供高效的事件监听和分发能力
  */
 
-#include <iostream>
 #include <cstring>
+#include "Logger.h"
 #include <unistd.h>
 #include "EPollPoller.h"
 #include "Channel.h"
@@ -25,7 +25,7 @@ EPollPoller::EPollPoller(EventLoop *loop)
 {
     if (epollfd_ < 0)
     {
-        std::cerr << "epoll_create1 failed" << strerror(errno) << std::endl;
+        LOG_ERROR("epoll_create1 failed: {}", strerror(errno));
         exit(EXIT_FAILURE);
     }
 }
@@ -69,7 +69,7 @@ void EPollPoller::poll(int timeoutMs, ChannelList *activeChannels)
         if (savedErrno != EINTR)
         {
             errno = savedErrno;
-            std::cerr << "epoll_wait failed" << strerror(errno) << std::endl;
+            LOG_ERROR("epoll_wait failed: {}", strerror(errno));
         }
     }
 }
@@ -136,7 +136,7 @@ void EPollPoller::update(int operation, Channel *channel)
 
     if (epoll_ctl(epollfd_, operation, fd, &event) < 0)
     {
-        std::cerr << "epoll_ctl " << operation << "failed:" << strerror(errno) << std::endl;
+        LOG_ERROR("epoll_ctl {} failed: {}", operation, strerror(errno));
     }
 }
 

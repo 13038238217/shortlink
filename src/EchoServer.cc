@@ -1,4 +1,4 @@
-#include <iostream>
+#include "Logger.h"
 #include "EchoServer.h"
 
 /// @brief EchoServer构造函数实现
@@ -50,12 +50,11 @@ void EchoServer::onConnection(const std::shared_ptr<TcpConnection> &conn)
 void EchoServer::onMessage(const std::shared_ptr<TcpConnection> &conn, Buffer *buf)
 {
     std::string message = buf->retrieveAllAsString();
-    std::cout << "[EchoServer] 收到 " << conn->name() << "数据：" << message;
+    LOG_INFO("[EchoServer] 收到 {} 数据：{}", conn->name().c_str(), message.c_str());
     conn->send(message);
 }
 
 void EchoServer::onWriteComplete(const std::shared_ptr<TcpConnection> &conn)
 {
-    std::cout << "[EchoServer] 已回显给" << conn->name() << std::endl
-              << std::endl;
+    LOG_DEBUG("[EchoServer] 已回显给 {}", conn->name().c_str());
 }

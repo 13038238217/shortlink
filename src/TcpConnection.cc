@@ -1,9 +1,9 @@
-#include <iostream>
 #include <cstring>
 #include <cassert>
 #include <unistd.h>
 #include <sys/socket.h>
 
+#include "Logger.h"
 #include "TcpConnection.h"
 #include "Channel.h"
 #include "SocketUtils.h"
@@ -308,7 +308,7 @@ void TcpConnection::sendInLoop(const char *data, size_t len)
             // EAGAIN/EWOULDBLOCK 是正常的非阻塞状态，不算错误
             if (errno != EAGAIN && errno != EWOULDBLOCK)
             {
-                std::cerr << "write 失败：" << std::strerror(errno) << std::endl;
+                LOG_ERROR("write 失败：{}", std::strerror(errno));
                 faultError = true; // 标记发生严重错误
             }
         }
@@ -372,7 +372,7 @@ void TcpConnection::handleRead()
             std::string(inputBuffer_.peek(), kPingPacket.size()) == kPingPacket)
         {
             inputBuffer_.retrieve(kPingPacket.size());
-            std::cout << "[收到心跳] 连接 " << name_ << "收到PING,回复PONG" << std::endl;
+            LOG_INFO("[收到心跳] 连接 {} 收到PING,回复PONG", name_.c_str());
             send(kPongPacket);
         }
         // 检查是否是心跳响应 PONG
@@ -396,7 +396,7 @@ void TcpConnection::handleRead()
     }
     else if (n < 0)
     {
-        std::cerr << "read 失败" << std::strerror(errno) << std::endl;
+        LOG_ERROR("read 失败: {}", std::strerror(errno));
         handleError();
     }
 }
@@ -435,7 +435,7 @@ void TcpConnection::handleWrite()
                 if (errno != EAGAIN && errno != EWOULDBLOCK)
                 {
                     // write 失败，记录错误日志
-                    std::cerr << "write 失败:" << std::strerror(errno) << std::endl;
+                    LOG_ERROR("write 失败: {}", std::strerror(errno));
                 }
                 break;
             }
@@ -494,7 +494,7 @@ void TcpConnection::handleClose()
 void TcpConnection::handleError()
 {
     loop_->assertInLoopThread();
-    std::cerr << "TcpConnection 报错:" << std::strerror(errno) << std::endl;
+    LOG_ERROR("TcpConnection 报错: {}", std::strerror(errno));
     handleClose();
 }
 
@@ -515,7 +515,7 @@ void TcpConnection::startHeartbeat()
     std::uniform_int_distribution<int> dist(0, kRandomOffsetMs);
     int randomOffset = dist(getRandomGenerator());
 
-    std::cout << "[第一次心跳设置]，心跳间隔时间为：" << randomOffset << std::endl;
+    LOG_INFO("[第一次心跳设置]，心跳间隔时间为：{}", randomOffset);
 
     scheduleHeartbeatCheck(randomOffset);
 }
@@ -550,13 +550,11 @@ void TcpConnection::scheduleHeartbeatCheck(int delayMs)
                             if (self->heartbeatSent_)
                             {
                                 self->consecutiveFailures_++;
-                                std::cout << "[心跳超时] 连接 " << self->name_ << "未收到心跳响应(连续失败："
-                                          << self->consecutiveFailures_ << ")" << std::endl;
+                                LOG_WARN("[心跳超时] 连接 {} 未收到心跳响应(连续失败：{}})", self->name_.c_str(), self->consecutiveFailures_);
 
                                 if (self->consecutiveFailures_ >= 3)
                                 {
-                                    std::cout << "[心跳失败] 连接 " << self->name_ << "连续失败3次，强制关闭"
-                                              << std::endl;
+                                    LOG_ERROR("[心跳失败] 连接 {} 连续失败3次，强制关闭", self->name_.c_str());
                                     self->forceClose();
                                 }
                                 else
@@ -568,8 +566,7 @@ void TcpConnection::scheduleHeartbeatCheck(int delayMs)
                             // 情况2：最近有数据传输，无需发送心跳
                             else if (timeSinceLastData < self->currentHeartbeatIntervalMs_)
                             {
-                                std::cout << "[心跳跳过] 连接 " << self->name_ << "最近" << timeSinceLastData
-                                          << "ms有数据，跳过心跳" << std::endl;
+                                LOG_DEBUG("[心跳跳过] 连接 {} 最近{}ms有数据，跳过心跳", self->name_.c_str(), timeSinceLastData);
                                 self->consecutiveFailures_ = 0;
                                 self->scheduleHeartbeatCheck(self->currentHeartbeatIntervalMs_);
                             }
@@ -597,8 +594,7 @@ void TcpConnection::adjustHeartbeatInterval(bool isFailure)
     {
         // 失败时间隔翻倍，不超过最大值
         currentHeartbeatIntervalMs_ = std::min(currentHeartbeatIntervalMs_ * 2, kMaxHeartbeatIntervalMs);
-        std::cout << "[心跳调整] 连接 " << name_ << " 心跳间隔调整为 "
-                  << currentHeartbeatIntervalMs_ << "ms (失败)" << std::endl;
+        LOG_INFO("[心跳调整] 连接 {} 心跳间隔调整为 {}ms (失败)", name_.c_str(), currentHeartbeatIntervalMs_);
     }
     else
     {
@@ -613,8 +609,7 @@ void TcpConnection::adjustHeartbeatInterval(bool isFailure)
             // RTT较小且当前间隔大于最小值，减小间隔
             currentHeartbeatIntervalMs_ = std::max(currentHeartbeatIntervalMs_ - 1000, kMinHeartbeatIntervalMs);
         }
-        std::cout << "[心跳调整] 连接 " << name_ << " 心跳间隔调整为 "
-                  << currentHeartbeatIntervalMs_ << "ms (RTT: " << rttMs_ << "ms)" << std::endl;
+        LOG_INFO("[心跳调整] 连接 {} 心跳间隔调整为 {}ms (RTT: {:.1f}ms)", name_.c_str(), currentHeartbeatIntervalMs_, rttMs_);
     }
 }
 
@@ -625,7 +620,7 @@ void TcpConnection::sendPing()
 {
     heartbeatSent_ = true;
     lastHeartbeatSendTime_ = TimeUtils::now();
-    std::cout << "[发送心跳] 连接 " << name_ << " 发送PING (间隔: " << currentHeartbeatIntervalMs_ << "ms)" << std::endl;
+    LOG_DEBUG("[发送心跳] 连接 {} 发送PING (间隔: {}ms)", name_.c_str(), currentHeartbeatIntervalMs_);
     send(kPingPacket);
 }
 
@@ -644,8 +639,7 @@ void TcpConnection::handleHeartbeatResponse()
     // 指数移动平均滤波：rtt = 0.7 * 旧rtt + 0.3 * 当前rtt
     rttMs_ = (rttMs_ * 0.7) + (currentRtt * 0.3);
 
-    std::cout << "[收到心跳响应] 连接 " << name_ << " 收到PONG (RTT: " << currentRtt
-              << "ms, 平滑RTT: " << static_cast<int>(rttMs_) << "ms)" << std::endl;
+    LOG_DEBUG("[收到心跳响应] 连接 {} 收到PONG (RTT: {}ms, 平滑RTT: {}ms)", name_.c_str(), currentRtt, static_cast<int>(rttMs_));
 
     // 根据RTT调整心跳间隔
     adjustHeartbeatInterval(false);

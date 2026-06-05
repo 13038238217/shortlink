@@ -1,6 +1,6 @@
 #include <arpa/inet.h>
-#include <iostream>
 #include <cstring>
+#include "Logger.h"
 #include "InetAddress.h"
 
 ///
@@ -27,7 +27,7 @@ InetAddress::InetAddress(const std::string &ip, uint16_t port)
     // 将点分十进制IP字符串转换为网络字节序的二进制形式
     if (inet_pton(AF_INET, ip.data(), &addr_.sin_addr) <= 0)
     {
-        std::cerr << "inet_pton失败：" << std::strerror(errno) << std::endl;
+        LOG_ERROR("inet_pton失败：{}", std::strerror(errno));
         exit(EXIT_FAILURE);
     }
 }
