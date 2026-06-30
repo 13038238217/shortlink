@@ -39,3 +39,6 @@ config.json
 
 # 日志文件
 *.log
+docs/shorturl_development_doc.md
+.gitignore
+docs/回调过程
