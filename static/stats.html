@@ -1,0 +1,230 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>访问统计查询 - 短链接系统</title>
+    <style>
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+        }
+
+        body {
+            background: #f5f7fa;
+            min-height: 100vh;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            padding: 20px;
+            color: #333;
+        }
+
+        .container {
+            width: 100%;
+            max-width: 600px;
+        }
+
+        .header {
+            text-align: center;
+            margin-bottom: 30px;
+        }
+
+        .header h1 {
+            font-size: 28px;
+            color: #1a73e8;
+            margin-bottom: 8px;
+        }
+
+        .header p {
+            color: #666;
+            font-size: 14px;
+        }
+
+        .back-link {
+            display: inline-block;
+            margin-top: 10px;
+            color: #1a73e8;
+            text-decoration: none;
+            font-size: 14px;
+        }
+
+        .back-link:hover {
+            text-decoration: underline;
+        }
+
+        .card {
+            background: #fff;
+            border-radius: 12px;
+            padding: 28px;
+            box-shadow: 0 2px 12px rgba(0, 0, 0, 0.08);
+            margin-bottom: 20px;
+        }
+
+        .card-title {
+            font-size: 18px;
+            font-weight: 600;
+            margin-bottom: 20px;
+            color: #222;
+        }
+
+        .form-group {
+            margin-bottom: 16px;
+        }
+
+        .form-group label {
+            display: block;
+            margin-bottom: 6px;
+            font-size: 14px;
+            color: #555;
+        }
+
+        .form-group input {
+            width: 100%;
+            padding: 10px 12px;
+            border: 1px solid #dcdfe6;
+            border-radius: 6px;
+            font-size: 14px;
+            outline: none;
+            transition: border-color 0.2s;
+        }
+
+        .form-group input:focus {
+            border-color: #1a73e8;
+        }
+
+        .btn {
+            width: 100%;
+            padding: 11px;
+            border: none;
+            border-radius: 6px;
+            font-size: 15px;
+            font-weight: 500;
+            cursor: pointer;
+            transition: background 0.2s;
+        }
+
+        .btn-primary {
+            background: #1a73e8;
+            color: #fff;
+        }
+
+        .btn-primary:hover {
+            background: #1557b0;
+        }
+
+        .stats-result {
+            margin-top: 16px;
+            padding: 12px;
+            background: #f0f7ff;
+            border-radius: 6px;
+            display: none;
+        }
+
+        .stats-result.show {
+            display: block;
+        }
+
+        .stats-number {
+            font-size: 24px;
+            font-weight: 600;
+            color: #1a73e8;
+            text-align: center;
+            margin: 8px 0;
+        }
+
+        .stats-label {
+            text-align: center;
+            font-size: 13px;
+            color: #666;
+        }
+
+        .tip {
+            margin-top: 10px;
+            font-size: 12px;
+            min-height: 16px;
+        }
+
+        .tip.error {
+            color: #e53935;
+        }
+
+        .tip.success {
+            color: #2e7d32;
+        }
+    </style>
+</head>
+
+<body>
+    <div class="container">
+        <div class="header">
+            <h1>访问统计查询</h1>
+            <p>查看短链接的累计访问次数</p>
+            <a href="/" class="back-link">← 返回首页</a>
+        </div>
+
+        <div class="card">
+            <div class="card-title">查询统计</div>
+
+            <div class="form-group">
+                <label for="queryCode">短链接码</label>
+                <input type="text" id="queryCode" placeholder="输入短码，如 000001">
+            </div>
+
+            <button class="btn btn-primary" onclick="queryStats()">
+                查询访问次数
+            </button>
+
+            <div class="stats-result" id="statsBox">
+                <div class="stats-number" id="visitCount">0</div>
+                <div class="stats-label">累计访问次数</div>
+            </div>
+
+            <div class="tip" id="statsTip"></div>
+        </div>
+    </div>
+
+    <script>
+        async function queryStats() {
+            const code = document.getElementById('queryCode').value.trim();
+            const tip = document.getElementById('statsTip');
+            const statsBox = document.getElementById('statsBox');
+
+            tip.className = 'tip';
+            tip.textContent = '';
+
+            if (!code) {
+                tip.className = 'tip error';
+                tip.textContent = '请输入短链接码';
+                return;
+            }
+
+            try {
+                const res = await fetch('/api/stats/' + code);
+                const data = await res.json();
+
+                if (res.ok) {
+                    document.getElementById('visitCount').textContent = data.data.visit_count;
+                    statsBox.classList.add('show');
+                } else {
+                    tip.className = 'tip error';
+                    tip.textContent = data.message || '查询失败，短链接不存在';
+                    statsBox.classList.remove('show');
+                }
+            } catch (e) {
+                tip.className = 'tip error';
+                tip.textContent = '网络错误，请检查服务是否启动';
+                statsBox.classList.remove('show');
+            }
+        }
+
+        document.getElementById('queryCode').addEventListener('keydown', e => {
+            if (e.key === 'Enter') queryStats();
+        });
+    </script>
+</body>
+
+</html>

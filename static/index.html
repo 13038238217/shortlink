@@ -1,0 +1,459 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>短链接生成系统</title>
+    <style>
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+        }
+
+        body {
+            background: #f5f7fa;
+            min-height: 100vh;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            padding: 20px;
+            color: #333;
+        }
+
+        .container {
+            width: 100%;
+            max-width: 600px;
+        }
+
+        .header {
+            text-align: center;
+            margin-bottom: 30px;
+        }
+
+        .header h1 {
+            font-size: 28px;
+            color: #1a73e8;
+            margin-bottom: 8px;
+        }
+
+        .header p {
+            color: #666;
+            font-size: 14px;
+        }
+
+        .card {
+            background: #fff;
+            border-radius: 12px;
+            padding: 28px;
+            box-shadow: 0 2px 12px rgba(0, 0, 0, 0.08);
+            margin-bottom: 20px;
+        }
+
+        .card-title {
+            font-size: 18px;
+            font-weight: 600;
+            margin-bottom: 20px;
+            color: #222;
+        }
+
+        .form-group {
+            margin-bottom: 16px;
+        }
+
+        .form-group label {
+            display: block;
+            margin-bottom: 6px;
+            font-size: 14px;
+            color: #555;
+        }
+
+        .form-group input {
+            width: 100%;
+            padding: 10px 12px;
+            border: 1px solid #dcdfe6;
+            border-radius: 6px;
+            font-size: 14px;
+            outline: none;
+            transition: border-color 0.2s;
+        }
+
+        .form-group input:focus {
+            border-color: #1a73e8;
+        }
+
+        .row {
+            display: flex;
+            gap: 12px;
+        }
+
+        .row .form-group {
+            flex: 1;
+        }
+
+        .btn {
+            width: 100%;
+            padding: 11px;
+            border: none;
+            border-radius: 6px;
+            font-size: 15px;
+            font-weight: 500;
+            cursor: pointer;
+            transition: background 0.2s;
+        }
+
+        .btn-primary {
+            background: #1a73e8;
+            color: #fff;
+        }
+
+        .btn-primary:hover {
+            background: #1557b0;
+        }
+
+        .btn-primary:disabled {
+            background: #90b9f2;
+            cursor: not-allowed;
+        }
+
+        .btn-secondary {
+            background: #f1f3f4;
+            color: #333;
+        }
+
+        .btn-secondary:hover {
+            background: #e8eaed;
+        }
+
+        .result-box {
+            margin-top: 20px;
+            padding: 14px;
+            background: #f8f9fa;
+            border-radius: 6px;
+            display: none;
+        }
+
+        .result-box.show {
+            display: block;
+        }
+
+        .result-item {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            margin-bottom: 10px;
+            font-size: 14px;
+        }
+
+        .result-item:last-child {
+            margin-bottom: 0;
+        }
+
+        .result-label {
+            color: #666;
+            width: 80px;
+            flex-shrink: 0;
+        }
+
+        .result-value {
+            flex: 1;
+            color: #222;
+            word-break: break-all;
+            margin-right: 10px;
+        }
+
+        .result-value a {
+            color: #1a73e8;
+            text-decoration: none;
+        }
+
+        .copy-btn {
+            padding: 4px 10px;
+            font-size: 12px;
+            border: 1px solid #dcdfe6;
+            background: #fff;
+            border-radius: 4px;
+            cursor: pointer;
+            flex-shrink: 0;
+        }
+
+        .copy-btn:hover {
+            border-color: #1a73e8;
+            color: #1a73e8;
+        }
+
+        .tip {
+            margin-top: 10px;
+            font-size: 12px;
+            min-height: 16px;
+        }
+
+        .tip.error {
+            color: #e53935;
+        }
+
+        .tip.success {
+            color: #2e7d32;
+        }
+
+        .stats-result {
+            margin-top: 16px;
+            padding: 12px;
+            background: #f0f7ff;
+            border-radius: 6px;
+            display: none;
+        }
+
+        .stats-result.show {
+            display: block;
+        }
+
+        .stats-number {
+            font-size: 24px;
+            font-weight: 600;
+            color: #1a73e8;
+            text-align: center;
+            margin: 8px 0;
+        }
+
+        .stats-label {
+            text-align: center;
+            font-size: 13px;
+            color: #666;
+        }
+    </style>
+</head>
+
+<body>
+    <div class="container">
+        <div class="header">
+            <h1>短链接生成系统</h1>
+            <p>基于 Reactor 高并发网络库实现</p>
+        </div>
+
+        <!-- 生成短链接卡片 -->
+        <div class="card">
+            <div class="card-title">生成短链接</div>
+
+            <div class="form-group">
+                <label for="longUrl">原始长链接</label>
+                <input type="text" id="longUrl" placeholder="请输入要缩短的链接，如 https://www.baidu.com">
+            </div>
+
+            <div class="row">
+                <div class="form-group" style="flex:0.8;">
+                    <label for="expireDays">有效期（天） <span style="color:#999;font-weight:400;font-size:12px;">0表示永不过期</span></label>
+                    <input type="number" id="expireDays" value="1" min="0" placeholder="0表示永不过期">
+                </div>
+                <div class="form-group" style="flex:1.2;">
+                    <label for="customCode">自定义短码（选填）</label>
+                    <input type="text" id="customCode" placeholder="长度>6位，仅字母数字">
+                </div>
+            </div>
+            <div class="tip" id="customCodeHint" style="color:#888;margin-top:-8px;margin-bottom:12px;">
+                留空则自动生成6位短码；自定义需超过6位且仅含字母和数字
+            </div>
+
+            <button class="btn btn-primary" id="generateBtn" onclick="generateShortLink()">
+                生成短链接
+            </button>
+
+            <div class="result-box" id="resultBox">
+                <div class="result-item">
+                    <span class="result-label">短链接</span>
+                    <span class="result-value"><a id="shortUrl" href="" target="_blank"></a></span>
+                    <button class="copy-btn" onclick="copyText('shortUrl', this)">复制</button>
+                </div>
+                <div class="result-item">
+                    <span class="result-label">原始链接</span>
+                    <span class="result-value" id="originUrl"></span>
+                </div>
+            </div>
+
+            <div class="tip" id="generateTip"></div>
+        </div>
+
+        <!-- 短链接跳转卡片 -->
+        <div class="card">
+            <div class="card-title">短链接跳转</div>
+
+            <div class="form-group">
+                <label for="jumpCode">短链接码</label>
+                <input type="text" id="jumpCode" placeholder="输入短码，如 000001">
+            </div>
+
+            <button class="btn btn-primary" onclick="jumpShortLink()">
+                跳转
+            </button>
+
+            <div class="tip" id="jumpTip"></div>
+        </div>
+
+        <!-- 访问统计卡片 -->
+        <div class="card" style="text-align:center;">
+            <button class="btn btn-secondary" onclick="window.location.href='/stats.html'">
+                访问统计查询
+            </button>
+        </div>
+    </div>
+
+    <script>
+        // 校验自定义短码格式
+        function validateCustomCode(code) {
+            if (!code) return true; // 空值跳过校验
+            // 长度必须 > 6
+            if (code.length <= 6) {
+                return false;
+            }
+            // 仅允许 Base62 字符（0-9, a-z, A-Z）
+            for (let i = 0; i < code.length; i++) {
+                const c = code.charAt(i);
+                if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'))) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        // 生成短链接
+        async function generateShortLink() {
+            const longUrl = document.getElementById('longUrl').value.trim();
+            const expireDays = parseInt(document.getElementById('expireDays').value) || 0;
+            const customCode = document.getElementById('customCode').value.trim();
+            const btn = document.getElementById('generateBtn');
+            const tip = document.getElementById('generateTip');
+            const resultBox = document.getElementById('resultBox');
+
+            tip.className = 'tip';
+            tip.textContent = '';
+
+            if (!longUrl) {
+                tip.className = 'tip error';
+                tip.textContent = '请输入原始链接';
+                return;
+            }
+
+            // 自定义短码前端校验
+            if (customCode && !validateCustomCode(customCode)) {
+                tip.className = 'tip error';
+                tip.textContent = '自定义短码格式不合法：长度需超过6位，且仅含字母和数字';
+                return;
+            }
+
+            btn.disabled = true;
+            btn.textContent = '生成中...';
+
+            try {
+                const reqBody = {
+                    url: longUrl,
+                    expire_sec: expireDays * 86400
+                };
+                if (customCode) {
+                    reqBody.custom_code = customCode;
+                }
+                const res = await fetch('/api/shorten', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(reqBody)
+                });
+
+                const data = await res.json();
+
+                if (res.ok) {
+                    // 短链接可点击跳转，展示原始短码
+                    const baseUrl = window.location.origin;
+                    const fullShortUrl = baseUrl + '/' + data.data.short_code;
+
+                    document.getElementById('shortUrl').href = fullShortUrl;
+                    document.getElementById('shortUrl').textContent = data.data.short_code;
+                    document.getElementById('originUrl').textContent = data.data.long_url;
+
+                    resultBox.classList.add('show');
+                    tip.className = 'tip success';
+                    tip.textContent = '生成成功';
+                } else {
+                    tip.className = 'tip error';
+                    tip.textContent = data.message || '生成失败';
+                    resultBox.classList.remove('show');
+                }
+            } catch (e) {
+                tip.className = 'tip error';
+                tip.textContent = '网络错误，请检查服务是否启动';
+                resultBox.classList.remove('show');
+            } finally {
+                btn.disabled = false;
+                btn.textContent = '生成短链接';
+            }
+        }
+
+        // 短链接跳转
+        function jumpShortLink() {
+            const code = document.getElementById('jumpCode').value.trim();
+            const tip = document.getElementById('jumpTip');
+
+            tip.className = 'tip';
+            tip.textContent = '';
+
+            if (!code) {
+                tip.className = 'tip error';
+                tip.textContent = '请输入短链接码';
+                return;
+            }
+
+            window.open(window.location.origin + '/' + code, '_blank');
+        }
+
+        // 复制文本
+        function copyText(elementId, btn) {
+            const el = document.getElementById(elementId);
+            const text = el.textContent || el.innerText;
+            if (!text) {
+                return;
+            }
+            // 优先使用 Clipboard API，不可用时降级到 execCommand
+            if (navigator.clipboard && window.isSecureContext) {
+                navigator.clipboard.writeText(text).then(() => {
+                    updateCopyBtn(btn);
+                }).catch(() => {
+                    fallbackCopy(text, btn);
+                });
+            } else {
+                fallbackCopy(text, btn);
+            }
+        }
+
+        function fallbackCopy(text, btn) {
+            const textarea = document.createElement('textarea');
+            textarea.value = text;
+            textarea.style.position = 'fixed';
+            textarea.style.opacity = '0';
+            document.body.appendChild(textarea);
+            textarea.select();
+            try {
+                document.execCommand('copy');
+                updateCopyBtn(btn);
+            } catch (e) {
+                alert('复制失败，请手动复制：' + text);
+            }
+            document.body.removeChild(textarea);
+        }
+
+        function updateCopyBtn(btn) {
+            document.querySelectorAll('.copy-btn').forEach(b => b.textContent = '复制');
+            btn.textContent = '已复制';
+            setTimeout(() => { btn.textContent = '复制'; }, 1500);
+        }
+
+        // 回车触发生成
+        document.getElementById('longUrl').addEventListener('keydown', e => {
+            if (e.key === 'Enter') generateShortLink();
+        });
+        document.getElementById('jumpCode').addEventListener('keydown', e => {
+            if (e.key === 'Enter') jumpShortLink();
+        });
+    </script>
+</body>
+
+</html>

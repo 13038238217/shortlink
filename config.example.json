@@ -1,0 +1,44 @@
+{
+  "_comment": "ShortLink 短链接服务示例配置文件。复制为 config.json 后按你的环境修改即可。所有字段都有代码兜底默认值，缺失也不会崩溃。",
+
+  "mysql": {
+    "host": "127.0.0.1",
+    "port": 3306,
+    "username": "root",
+    "password": "your_mysql_password_here",
+    "database": "short_link_db",
+    "pool_max_size": 10,
+    "init_conn": 5,
+    "useSSL": false,
+    "characterEncoding": "utf8mb4",
+    "serverTimezone": "UTC",
+    "connectTimeout": 3000,
+    "socketTimeout": 10000
+  },
+
+  "redis": {
+    "host": "127.0.0.1",
+    "port": 6379,
+    "password": "",
+    "db": 0,
+    "pool_max_size": 10,
+    "socket_timeout_ms": 1000,
+    "connect_timeout_ms": 1000,
+    "pool_wait_timeout_ms": 500,
+    "pool_idle_timeout_sec": 60
+  },
+
+  "server": {
+    "port": 8080,
+    "thread_num": 3,
+    "static_dir": "./static/",
+    "default_expire_sec": 86400
+  },
+
+  "cache": {
+    "hot_key_expire_sec": 3600,
+    "temp_key_expire_sec": 1800,
+    "null_key_expire_sec": 60,
+    "jitter_sec": 60
+  }
+}
